@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -96,6 +97,16 @@ func TestIntegration(t *testing.T) {
 	client(t, env, "GET", "/_matrix/client/v3/account/whoami", "application/json", nil, &who)
 	server := who.UserID[strings.Index(who.UserID, ":")+1:]
 	stamp := time.Now().UnixNano()
+	// The tests send a burst of messages; lift the message rate limit.
+	client(t, env, "POST", "/_synapse/admin/v1/users/"+url.PathEscape(who.UserID)+"/override_ratelimit", "application/json",
+		[]byte(`{"messages_per_second":0,"burst_count":0}`), nil)
+	t.Cleanup(func() {
+		req, _ := http.NewRequest("DELETE", strings.TrimRight(env["SYNAPSE_URL"], "/")+"/_synapse/admin/v1/users/"+url.PathEscape(who.UserID)+"/override_ratelimit", nil)
+		req.Header.Set("Authorization", "Bearer "+env["SYNAPSE_TOKEN"])
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	})
 
 	t.Run("users", func(t *testing.T) {
 		uid := fmt.Sprintf("@hs%d:%s", stamp, server)
@@ -298,6 +309,75 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("not quarantined: %v", info)
 		}
 		mustRun(t, env, "", "media", "unquarantine", up.ContentURI)
+
+		// History purge: by event without --wait, then by time with --wait.
+		var sent struct {
+			EventID string `json:"event_id"`
+		}
+		for i := 0; i < 3; i++ {
+			client(t, env, "PUT", fmt.Sprintf("/_matrix/client/v3/rooms/%s/send/m.room.message/old%d%s", cr.RoomID, i, alias),
+				"application/json", []byte(`{"msgtype":"m.text","body":"old"}`), &sent)
+		}
+		messages := func() []string {
+			var page struct {
+				Chunk []struct {
+					Content struct {
+						Body string `json:"body"`
+					} `json:"content"`
+				} `json:"chunk"`
+			}
+			client(t, env, "GET", "/_matrix/client/v3/rooms/"+cr.RoomID+"/messages?dir=b&limit=100", "application/json", nil, &page)
+			var bodies []string
+			for _, e := range page.Chunk {
+				if e.Content.Body != "" {
+					bodies = append(bodies, e.Content.Body)
+				}
+			}
+			return bodies
+		}
+		var ps map[string]any
+		mustJSON(t, mustRun(t, env, "", "rooms", "purge-history", cr.RoomID, "--event", sent.EventID, "--delete-local", "--yes", "--json"), &ps)
+		purgeID, _ := ps["purge_id"].(string)
+		if purgeID == "" || ps["room_id"] != cr.RoomID {
+			t.Fatalf("purge by event %v", ps)
+		}
+		deadline = time.Now().Add(30 * time.Second)
+		for {
+			mustJSON(t, mustRun(t, env, "", "rooms", "purge-status", purgeID, "--json"), &ps)
+			if ps["status"] == "complete" {
+				break
+			}
+			if ps["status"] != "active" || time.Now().After(deadline) {
+				t.Fatalf("purge status %v", ps)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		// The purge point itself is kept, the two before it are gone.
+		if got := messages(); slices.Index(got, "old") < 0 || slices.Contains(got[slices.Index(got, "old")+1:], "old") {
+			t.Fatalf("messages after event purge: %q", got)
+		}
+		time.Sleep(50 * time.Millisecond)
+		client(t, env, "PUT", "/_matrix/client/v3/rooms/"+cr.RoomID+"/send/m.room.message/new"+alias,
+			"application/json", []byte(`{"msgtype":"m.text","body":"new"}`), &sent)
+		// Take the cutoff from the server's clock, not ours: everything before "new".
+		var ev struct {
+			OriginServerTS int64 `json:"origin_server_ts"`
+		}
+		client(t, env, "GET", "/_matrix/client/v3/rooms/"+cr.RoomID+"/event/"+url.PathEscape(sent.EventID), "application/json", nil, &ev)
+		cutoff := fmt.Sprint(ev.OriginServerTS)
+		if r := itRun(t, env, "", "rooms", "purge-history", cr.RoomID, "--before", cutoff); r.code != exitUsage || !strings.Contains(r.stderr, "--yes") {
+			t.Fatalf("purge without --yes: %+v", r)
+		}
+		mustJSON(t, mustRun(t, env, "", "rooms", "purge-history", cr.RoomID, "--before", cutoff, "--delete-local", "--yes", "--wait", "--poll", "500ms", "--json"), &ps)
+		if ps["status"] != "complete" || ps["room_id"] != cr.RoomID {
+			t.Fatalf("purge by time %v", ps)
+		}
+		if got := messages(); slices.Contains(got, "old") || !slices.Contains(got, "new") {
+			t.Fatalf("messages after purge: %q", got)
+		}
+		if r := itRun(t, env, "", "rooms", "purge-status", "no-such-purge"); r.code != exitNotFound {
+			t.Fatalf("unknown purge id: %+v", r)
+		}
 
 		mustRun(t, env, "", "rooms", "block", cr.RoomID)
 		mustRun(t, env, "", "rooms", "unblock", cr.RoomID)

@@ -298,6 +298,8 @@ func TestDestructiveNeedsYes(t *testing.T) {
 		{"media", "delete", "mxc://example.org/abc"},
 		{"media", "delete-before", "--before", "90d"},
 		{"media", "purge-remote", "--before", "30d"},
+		{"rooms", "purge-history", "!r:example.org", "--before", "90d"},
+		{"rooms", "purge-history", "!r:example.org", "--event", "$e"},
 	} {
 		r := f.run(t, "", args...)
 		if r.code != exitUsage || !strings.Contains(r.stderr, "--yes") {
@@ -756,5 +758,94 @@ func TestUsersWhois(t *testing.T) {
 	r = f.run(t, "", "users", "whois", "@c:example.org", "--json")
 	if r.code != 0 || !strings.Contains(r.stdout, `"devices": {}`) {
 		t.Fatalf("%+v", r)
+	}
+}
+
+func TestRoomsPurgeHistory(t *testing.T) {
+	f := newFake(t)
+	route := "POST /_synapse/admin/v1/purge_history/%21r:example.org"
+	f.on(route, 200, `{"purge_id":"pg1"}`)
+	n := 0
+	f.routes["GET /_synapse/admin/v1/purge_history_status/pg1"] = func(w http.ResponseWriter, r *http.Request) {
+		n++
+		st := "active"
+		if n >= 2 {
+			st = "complete"
+		}
+		io.WriteString(w, `{"status":"`+st+`"}`)
+	}
+
+	before := time.Now().Add(-90 * 24 * time.Hour).UnixMilli()
+	r := f.run(t, "", "rooms", "purge-history", "!r:example.org", "--before", "90d", "--yes", "--wait", "--json")
+	if r.code != 0 || n != 2 || !strings.Contains(r.stderr, "--delete-local") {
+		t.Fatalf("n=%d %+v", n, r)
+	}
+	var out map[string]any
+	json.Unmarshal([]byte(r.stdout), &out)
+	if out["purge_id"] != "pg1" || out["room_id"] != "!r:example.org" || out["status"] != "complete" {
+		t.Fatalf("out %v", out)
+	}
+	var body map[string]any
+	json.Unmarshal([]byte(f.requests()[0].body), &body)
+	ts, _ := body["purge_up_to_ts"].(float64)
+	if d := int64(ts) - before; d < -5000 || d > 5000 || len(body) != 1 {
+		t.Fatalf("body %v (want ts near %d)", body, before)
+	}
+
+	r = f.run(t, "", "rooms", "purge-history", "!r:example.org", "--event", "$ev1", "--delete-local", "--yes")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "pg1" {
+		t.Fatalf("by event: %+v", r)
+	}
+	r = f.run(t, "", "rooms", "purge-history", "!r:example.org", "--event", "$ev1", "--yes", "--json")
+	if r.code != 0 || strings.Contains(r.stdout, "status") || !strings.Contains(r.stdout, `"purge_id": "pg1"`) {
+		t.Fatalf("by event json: %+v", r)
+	}
+	reqs := f.requests()
+	body = nil
+	json.Unmarshal([]byte(reqs[len(reqs)-2].body), &body)
+	if body["purge_up_to_event_id"] != "$ev1" || body["delete_local_events"] != true || len(body) != 2 {
+		t.Fatalf("event body %v", body)
+	}
+
+	f.routes["GET /_synapse/admin/v1/purge_history_status/pg1"] = func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"status":"failed","error":"boom"}`)
+	}
+	// Like delete-status, reading a failed purge is not itself an error.
+	r = f.run(t, "", "rooms", "purge-status", "pg1")
+	if r.code != 0 || !strings.Contains(r.stdout, "failed") || !strings.Contains(r.stdout, "boom") {
+		t.Fatalf("failed status: %+v", r)
+	}
+	r = f.run(t, "", "rooms", "purge-history", "!r:example.org", "--before", "2024-01-01", "--yes", "--wait")
+	if r.code != exitError || !strings.Contains(r.stderr, "boom") || strings.Contains(r.stderr, "--delete-local") {
+		t.Fatalf("failed wait: %+v", r)
+	}
+
+	f.on(route, 404, `{"errcode":"M_NOT_FOUND","error":"there is no event to be purged"}`)
+	r = f.run(t, "", "rooms", "purge-history", "!r:example.org", "--before", "2024-01-01", "--yes")
+	if r.code != exitNotFound || !strings.Contains(r.stderr, "nothing to purge") {
+		t.Fatalf("nothing to purge: %+v", r)
+	}
+	r = f.run(t, "", "rooms", "purge-status", "gone")
+	if r.code != exitNotFound {
+		t.Fatalf("unknown purge: %+v", r)
+	}
+
+	sent := len(f.requests())
+	for _, args := range [][]string{
+		{"rooms", "purge-history", "!r:example.org", "--yes"},
+		{"rooms", "purge-history", "!r:example.org", "--before", "1d", "--event", "$e", "--yes"},
+		{"rooms", "purge-history", "!r:example.org", "--event", "ev", "--yes"},
+		{"rooms", "purge-history", "!r:example.org", "--before", "1700000000", "--yes"},
+		{"rooms", "purge-history", "!r:example.org", "--before", "soon", "--yes"},
+		{"rooms", "purge-history", "#a:example.org", "--before", "1d", "--yes"},
+		{"rooms", "purge-history", "!r:example.org", "--before", "1d", "--yes", "--wait", "--poll", "0s"},
+		{"rooms", "purge-status"},
+	} {
+		if r := f.run(t, "", args...); r.code != exitUsage {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+	if got := len(f.requests()); got != sent {
+		t.Fatalf("%d requests from bad usage", got-sent)
 	}
 }

@@ -13,7 +13,7 @@ import (
 func roomsGroup() *group {
 	return &group{
 		name:  "rooms",
-		short: "list, show, block and delete rooms",
+		short: "list, show, block and delete rooms; purge room history",
 		commands: []*command{
 			{
 				name:  "list",
@@ -56,6 +56,21 @@ func roomsGroup() *group {
 				},
 				run: roomsDeleteStatus,
 			},
+			{
+				name:  "purge-history",
+				args:  "<room-id>",
+				short: "Purge old events from a room. Needs --yes and --before or --event. Prints the purge ID, or with --wait the final status.",
+				flags: func(fs *flag.FlagSet) {
+					fs.Bool("yes", false, "confirm")
+					fs.String("before", "", "purge events received before this time: RFC 3339, YYYY-MM-DD, Unix ms, or an age like 90d")
+					fs.String("event", "", "purge events before this event ID ($...); the event itself is kept")
+					fs.Bool("delete-local", false, "also purge events sent by local users (kept by default)")
+					fs.Bool("wait", false, "wait until the purge finishes")
+					fs.Duration("poll", 2*time.Second, "status poll interval with --wait")
+				},
+				run: roomsPurgeHistory,
+			},
+			{name: "purge-status", args: "<purge-id>", short: "Show the status of a history purge.", run: roomsPurgeStatus},
 			{name: "block", args: "<room-id>", short: "Block joins to a room.", run: roomsBlock(true)},
 			{name: "unblock", args: "<room-id>", short: "Unblock a room.", run: roomsBlock(false)},
 		},
@@ -330,4 +345,132 @@ func roomsBlock(block bool) func(context.Context, *app, *flag.FlagSet, []string)
 		}
 		return a.done(map[string]any{"room_id": args[0], "blocked": block}, "%s %s", word, args[0])
 	}
+}
+
+// purgeResult is what purge-history and purge-status print with --json.
+type purgeResult struct {
+	PurgeID string `json:"purge_id"`
+	RoomID  string `json:"room_id,omitempty"`
+	Status  string `json:"status,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func roomsPurgeHistory(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<room-id>"); err != nil {
+		return err
+	}
+	room := args[0]
+	if err := roomID(room); err != nil {
+		return err
+	}
+	before, event := strings.TrimSpace(str(fs, "before")), strings.TrimSpace(str(fs, "event"))
+	if (before == "") == (event == "") {
+		return usagef("give exactly one of --before and --event")
+	}
+	req := synapseadmin.PurgeHistoryRequest{DeleteLocalEvents: boolFlag(fs, "delete-local")}
+	var scope string
+	if event != "" {
+		if !strings.HasPrefix(event, "$") {
+			return usagef("--event wants an event ID ($...), got %q", event)
+		}
+		req.PurgeUpToEventID = event
+		scope = "before event " + event
+	} else {
+		t, err := parseAgo(before, time.Now())
+		if err != nil {
+			return usagef("--before: %v", err)
+		}
+		if t.UnixMilli() < 1e11 {
+			// Also catches Unix seconds passed as milliseconds.
+			return usagef("--before %q is before 1973; pass Unix milliseconds, not seconds", before)
+		}
+		req.PurgeUpToTS = t.UnixMilli()
+		scope = "received before " + t.UTC().Format(time.RFC3339)
+	}
+	who := "remote users' events"
+	if req.DeleteLocalEvents {
+		who = "all events, local users' too,"
+	}
+	if !boolFlag(fs, "yes") {
+		return usagef("this purges %s in %s %s and can't be undone; pass --yes", who, room, scope)
+	}
+	poll := fs.Lookup("poll").Value.(flag.Getter).Get().(time.Duration)
+	if poll <= 0 {
+		return usagef("--poll must be positive")
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	id, err := c.Rooms.PurgeHistory(ctx, room, req)
+	if err != nil {
+		if req.PurgeUpToTS != 0 && isNotFound(err) {
+			return fmt.Errorf("nothing to purge: no event in %s is that old (%w)", room, err)
+		}
+		return err
+	}
+	if !boolFlag(fs, "wait") {
+		return a.done(purgeResult{PurgeID: id, RoomID: room}, "%s", id)
+	}
+	fmt.Fprintf(a.env.Stderr, "purge ID %s, waiting\n", id)
+	for {
+		st, err := c.Rooms.PurgeHistoryStatus(ctx, id)
+		if err != nil {
+			return err
+		}
+		if st.Done() {
+			p := purgeResult{PurgeID: id, RoomID: room, Status: st.Status, Error: st.Error}
+			if err := printPurgeStatus(a, p); err != nil {
+				return err
+			}
+			if st.Status == synapseadmin.PurgeStatusFailed {
+				return purgeFailed(p)
+			}
+			if !req.DeleteLocalEvents {
+				fmt.Fprintln(a.env.Stderr, "events sent by local users were kept; add --delete-local to purge them too")
+			}
+			return nil
+		}
+		if err := a.env.Sleep(ctx, poll); err != nil {
+			return err
+		}
+	}
+}
+
+func roomsPurgeStatus(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<purge-id>"); err != nil {
+		return err
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	st, err := c.Rooms.PurgeHistoryStatus(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	return printPurgeStatus(a, purgeResult{PurgeID: args[0], Status: st.Status, Error: st.Error})
+}
+
+// printPurgeStatus prints a purge's state.
+func printPurgeStatus(a *app, p purgeResult) error {
+	if a.json {
+		return printJSON(a.env.Stdout, p)
+	}
+	pairs := []any{"purge", p.PurgeID}
+	if p.RoomID != "" {
+		pairs = append(pairs, "room", p.RoomID)
+	}
+	pairs = append(pairs, "status", p.Status)
+	if p.Error != "" {
+		pairs = append(pairs, "error", p.Error)
+	}
+	return kv(a.env.Stdout, pairs...)
+}
+
+func purgeFailed(p purgeResult) error {
+	if p.Error == "" {
+		return fmt.Errorf("purge %s failed", p.PurgeID)
+	}
+	return fmt.Errorf("purge %s failed: %s", p.PurgeID, p.Error)
 }

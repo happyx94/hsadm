@@ -50,6 +50,7 @@ hsadm users whois @alice:example.org
 hsadm rooms list --order-by joined_members --dir b --limit 20
 hsadm rooms delete '!abc:example.org' --block --yes --wait
 hsadm rooms delete-status --room '!abc:example.org'
+hsadm rooms purge-history '!abc:example.org' --before 365d --yes --wait
 
 hsadm tokens create --uses 5 --expires 7d
 hsadm tokens update abcd1234 --uses unlimited --expires never
@@ -85,14 +86,17 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases.
 | Group | Commands |
 | --- | --- |
 | `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `lock` `shadow-ban` `whois` `devices` `rooms` `media` |
-| `rooms` | `list` `show` `members` `delete` `delete-status` `block` `unblock` |
+| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `block` `unblock` |
 | `tokens` | `list` `show` `create` `update` `delete` |
 | `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
 | `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
 | `server` | `version` `notice` |
 
-Commands that can't be undone (deactivate, room delete, token delete, media delete and purge, event re-signing) refuse to run without
+Commands that can't be undone (deactivate, room delete, history purge, token delete, media delete and purge, event re-signing) refuse to run without
 `--yes`. A queued `bg resign` job can't be cancelled through the admin API.
+
+`rooms purge-history` keeps events sent by local users unless you add `--delete-local`, so on a server that
+mostly talks to itself it frees little without it. Room state and the latest message are always kept.
 
 `users lock` keeps the account and its sessions, but every API call fails with `M_USER_LOCKED` until it's unlocked.
 
@@ -101,9 +105,9 @@ Commands that can't be undone (deactivate, room delete, token delete, media dele
 | Code | Meaning |
 | --- | --- |
 | 0 | success |
-| 1 | error (network, permission, server error) |
+| 1 | error (network, permission, server error), or a purge or deletion waited on with `--wait` failed |
 | 2 | bad usage |
-| 3 | the user, room, token or media wasn't found |
+| 3 | the user, room, event, token, media or purge wasn't found, or there was nothing to purge |
 
 ## Tests
 
