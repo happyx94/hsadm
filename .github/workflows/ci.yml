@@ -21,6 +21,7 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: false
       - name: gofmt
+        if: matrix.go == 'stable'
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - run: go vet -tags integration ./...

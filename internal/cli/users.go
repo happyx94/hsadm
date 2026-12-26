@@ -4,7 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"strconv"
 
 	synapseadmin "github.com/happyx94/synapse-admin-go"
 )
@@ -216,7 +215,7 @@ func usersCreate(ctx context.Context, a *app, fs *flag.FlagSet, args []string) e
 	}
 	if _, err := c.Users.Get(ctx, args[0]); err == nil {
 		return fmt.Errorf("%s already exists", args[0])
-	} else if !synapseadmin.IsNotFound(err) {
+	} else if !isNotFound(err) {
 		return err
 	}
 	u, created, err := c.Users.Put(ctx, args[0], upd)
@@ -224,7 +223,7 @@ func usersCreate(ctx context.Context, a *app, fs *flag.FlagSet, args []string) e
 		return err
 	}
 	if !created {
-		return fmt.Errorf("%s was created by someone else meanwhile; it has been updated instead", args[0])
+		return fmt.Errorf("%s was created by someone else meanwhile, and the given settings (password, admin, display name) were applied to it", args[0])
 	}
 	if a.json {
 		return printJSON(a.env.Stdout, u)
@@ -274,8 +273,12 @@ func usersSetAdmin(ctx context.Context, a *app, fs *flag.FlagSet, args []string)
 	if err := wantArgs(args, 2, "<user> <true|false>"); err != nil {
 		return err
 	}
-	admin, err := strconv.ParseBool(args[1])
-	if err != nil {
+	var admin bool
+	switch args[1] {
+	case "true":
+		admin = true
+	case "false":
+	default:
 		return usagef("second argument must be true or false")
 	}
 	c, err := a.api()

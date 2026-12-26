@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 )
 
 // printJSON writes v as indented JSON.
@@ -39,13 +41,7 @@ func toAny(s []string) []any {
 func (t *table) row(cols ...any) {
 	parts := make([]string, len(cols))
 	for i, c := range cols {
-		s := fmt.Sprint(c)
-		s = strings.Map(func(r rune) rune {
-			if r == '\t' || r == '\n' || r == '\r' {
-				return ' '
-			}
-			return r
-		}, s)
+		s := clean(fmt.Sprint(c))
 		if s == "" {
 			s = "-"
 		}
@@ -60,7 +56,7 @@ func (t *table) flush() error { return t.tw.Flush() }
 func kv(w io.Writer, pairs ...any) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 1, ' ', 0)
 	for i := 0; i+1 < len(pairs); i += 2 {
-		v := fmt.Sprint(pairs[i+1])
+		v := clean(fmt.Sprint(pairs[i+1]))
 		if v == "" {
 			v = "-"
 		}
@@ -69,7 +65,19 @@ func kv(w io.Writer, pairs ...any) error {
 	return tw.Flush()
 }
 
-// msTime formats Unix milliseconds in UTC; 0 is shown as "-".
+// clean replaces control characters (escape sequences, newlines, tabs) with
+// spaces. Names and topics come from remote servers and must not drive the
+// terminal.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// msTime formats Unix milliseconds in UTC; 0 gives "".
 func msTime(ms int64) string {
 	if ms <= 0 {
 		return ""
@@ -124,16 +132,17 @@ func parseDays(s string) (time.Duration, bool, error) {
 	if s == "" {
 		return 0, false, nil
 	}
+	const maxDays = 36500
 	if strings.HasSuffix(s, "d") {
-		var n float64
-		if _, err := fmt.Sscanf(strings.TrimSuffix(s, "d"), "%g", &n); err != nil || n < 0 {
-			return 0, true, fmt.Errorf("bad duration %q", s)
+		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
+		if err != nil || n <= 0 || n > maxDays {
+			return 0, true, fmt.Errorf("bad duration %q: want more than 0 and at most %dd", s, maxDays)
 		}
 		return time.Duration(n * float64(24*time.Hour)), true, nil
 	}
 	if d, err := time.ParseDuration(s); err == nil {
-		if d < 0 {
-			return 0, true, fmt.Errorf("bad duration %q", s)
+		if d <= 0 || d > maxDays*24*time.Hour {
+			return 0, true, fmt.Errorf("bad duration %q: want more than 0 and at most %dd", s, maxDays)
 		}
 		return d, true, nil
 	}
@@ -147,8 +156,7 @@ func parseAbs(s string) (time.Time, error) {
 	if t, err := time.Parse("2006-01-02", s); err == nil {
 		return t, nil
 	}
-	var ms int64
-	if _, err := fmt.Sscanf(s, "%d", &ms); err == nil && fmt.Sprint(ms) == s && ms > 0 {
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil && ms > 0 {
 		return time.UnixMilli(ms), nil
 	}
 	return time.Time{}, fmt.Errorf("bad time %q: want RFC 3339, YYYY-MM-DD, Unix ms or a duration like 30d", s)

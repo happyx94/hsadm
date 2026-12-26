@@ -442,7 +442,7 @@ func TestMedia(t *testing.T) {
 	}
 	f.on("GET /_synapse/admin/v1/room/%21r:example.org/media", 200, `{"local":["mxc://example.org/l1"],"remote":[]}`)
 	r = f.run(t, "", "media", "list", "--room", "!r:example.org", "--json")
-	if r.code != 0 || !strings.Contains(r.stdout, `"remote": []`) {
+	if r.code != 0 || !strings.Contains(r.stdout, `"origin": "local"`) || !strings.Contains(r.stdout, `"mxc": "mxc://example.org/l1"`) {
 		t.Fatalf("room media: %+v", r)
 	}
 	r = f.run(t, "", "media", "list")
@@ -475,6 +475,90 @@ func TestBackgroundUpdates(t *testing.T) {
 	}
 }
 
+func TestCleanStripsControlChars(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v1/rooms/%21r:example.org", 200, `{"room_id":"!r:example.org","name":"evil\u001b[2Jname","topic":"line1\nline2\u0007"}`)
+	r := f.run(t, "", "rooms", "show", "!r:example.org")
+	if r.code != 0 || strings.ContainsAny(r.stdout, "\x1b\x07") || strings.Contains(r.stdout, "line1\nline2") {
+		t.Fatalf("%q", r.stdout)
+	}
+	r = f.run(t, "", "rooms", "show", "!r:example.org", "--json")
+	if !strings.Contains(r.stdout, `\u001b`) {
+		t.Fatalf("JSON should keep the raw value escaped: %s", r.stdout)
+	}
+}
+
+func TestNotFoundOnlyForMNotFound(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v2/users/@a:example.org", 404, `{"errcode":"M_UNRECOGNIZED","error":"Unrecognized request"}`)
+	if r := f.run(t, "", "users", "show", "@a:example.org"); r.code != exitError {
+		t.Fatalf("M_UNRECOGNIZED: %+v", r)
+	}
+	f.on("GET /_synapse/admin/v2/users/@b:example.org", 404, `<html>nginx</html>`)
+	if r := f.run(t, "", "users", "show", "@b:example.org"); r.code != exitError {
+		t.Fatalf("proxy 404: %+v", r)
+	}
+	// users create must not PUT when the pre-check 404 isn't M_NOT_FOUND.
+	f.reqs = nil
+	if r := f.run(t, "", "users", "create", "@b:example.org"); r.code != exitError || len(f.requests()) != 1 {
+		t.Fatalf("create after proxy 404: %+v %v", r, f.requests())
+	}
+}
+
+func TestDeleteStatusNoTasks(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v2/rooms/%21r:example.org/delete_status", 404, `{"errcode":"M_NOT_FOUND","error":"No delete task for room_id"}`)
+	r := f.run(t, "", "rooms", "delete-status", "--room", "!r:example.org", "--json")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "[]" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestRoomAliasRejected(t *testing.T) {
+	f := newFake(t)
+	for _, args := range [][]string{
+		{"rooms", "show", "#a:example.org"},
+		{"rooms", "members", "#a:example.org"},
+		{"rooms", "block", "#a:example.org"},
+		{"media", "list", "--room", "#a:example.org"},
+		{"media", "list", "--room", "!a:example.org", "--limit", "3"},
+		{"rooms", "delete", "!a:example.org", "--yes", "--message", "bye"},
+		{"users", "list", "true"},
+	} {
+		if r := f.run(t, "", args...); r.code != exitUsage {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+	if len(f.requests()) != 0 {
+		t.Fatalf("requests made: %v", f.requests())
+	}
+}
+
+func TestRedirectToOtherHostRefused(t *testing.T) {
+	other := newFake(t)
+	other.on("GET /_synapse/admin/v1/server_version", 200, `{"server_version":"x"}`)
+	f := newFake(t)
+	f.routes["GET /_synapse/admin/v1/server_version"] = func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.srv.URL+r.URL.Path, http.StatusFound)
+	}
+	r := f.run(t, "", "server", "version")
+	if r.code != exitError || !strings.Contains(r.stderr, "refusing redirect") {
+		t.Fatalf("%+v", r)
+	}
+	if len(other.requests()) != 0 {
+		t.Fatal("token sent to other host")
+	}
+}
+
+func TestHelpGoesToStdout(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"--help"}, {"users", "help"}, {"users", "list", "-h"}} {
+		r := runWith(t, nil, "", args...)
+		if r.code != 0 || r.stdout == "" {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+}
+
 func TestParseWhen(t *testing.T) {
 	now := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC)
 	cases := map[string]time.Time{
@@ -493,7 +577,7 @@ func TestParseWhen(t *testing.T) {
 	if got, _ := parseWhen("1d", now); !got.Equal(now.Add(24 * time.Hour)) {
 		t.Errorf("parseWhen 1d = %v", got)
 	}
-	for _, bad := range []string{"", "soon", "-3d", "-1h", "12.5.3"} {
+	for _, bad := range []string{"", "soon", "-3d", "-1h", "12.5.3", "3xd", "0", "0d", "1e12d", "0s"} {
 		if _, err := parseAgo(bad, now); err == nil {
 			t.Errorf("parseAgo(%q) accepted", bad)
 		}

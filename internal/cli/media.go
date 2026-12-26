@@ -128,6 +128,12 @@ func mediaList(ctx context.Context, a *app, fs *flag.FlagSet, args []string) err
 	if user != "" {
 		return usersMedia(ctx, a, fs, []string{user})
 	}
+	if intFlag(fs, "limit") != 0 || str(fs, "order-by") != "" || str(fs, "dir") != "" {
+		return usagef("--limit, --order-by and --dir only apply with --user")
+	}
+	if err := roomID(room); err != nil {
+		return err
+	}
 	c, err := a.api()
 	if err != nil {
 		return err
@@ -136,21 +142,23 @@ func mediaList(ctx context.Context, a *app, fs *flag.FlagSet, args []string) err
 	if err != nil {
 		return err
 	}
-	if rm.Local == nil {
-		rm.Local = []string{}
+	type item struct {
+		Origin string `json:"origin"`
+		MXC    string `json:"mxc"`
 	}
-	if rm.Remote == nil {
-		rm.Remote = []string{}
-	}
-	if a.json {
-		return printJSON(a.env.Stdout, rm)
-	}
-	t := newTable(a.env.Stdout, "ORIGIN", "MXC URI")
+	items := []item{}
 	for _, u := range rm.Local {
-		t.row("local", u)
+		items = append(items, item{"local", u})
 	}
 	for _, u := range rm.Remote {
-		t.row("remote", u)
+		items = append(items, item{"remote", u})
+	}
+	if a.json {
+		return printJSON(a.env.Stdout, items)
+	}
+	t := newTable(a.env.Stdout, "ORIGIN", "MXC URI")
+	for _, it := range items {
+		t.row(it.Origin, it.MXC)
 	}
 	return t.flush()
 }

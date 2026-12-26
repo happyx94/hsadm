@@ -117,7 +117,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 	showVersion := global.Bool("version", false, "")
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			a.printTop()
+			a.printTop(env.Stdout)
 			return exitOK
 		}
 		fmt.Fprintf(env.Stderr, "hsadm: %v\n", err)
@@ -128,11 +128,12 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return exitOK
 	}
 	rest := global.Args()
-	if len(rest) == 0 || rest[0] == "help" {
-		a.printTop()
-		if len(rest) == 0 {
-			return exitUsage
-		}
+	if len(rest) == 0 {
+		a.printTop(env.Stderr)
+		return exitUsage
+	}
+	if rest[0] == "help" {
+		a.printTop(env.Stdout)
 		return exitOK
 	}
 	if rest[0] == "version" {
@@ -142,14 +143,15 @@ func Run(ctx context.Context, args []string, env Env) int {
 	g := findGroup(rest[0])
 	if g == nil {
 		fmt.Fprintf(env.Stderr, "hsadm: unknown group %q\n\n", rest[0])
-		a.printTop()
+		a.printTop(env.Stderr)
 		return exitUsage
 	}
-	if len(rest) < 2 || rest[1] == "help" || rest[1] == "-h" || rest[1] == "--help" {
+	if len(rest) < 2 {
 		printGroup(env.Stderr, g)
-		if len(rest) < 2 {
-			return exitUsage
-		}
+		return exitUsage
+	}
+	if rest[1] == "help" || rest[1] == "-h" || rest[1] == "--help" {
+		printGroup(env.Stdout, g)
 		return exitOK
 	}
 	var cmd *command
@@ -191,10 +193,16 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return exitUsage
 	}
 	fmt.Fprintf(env.Stderr, "hsadm: %v\n", err)
-	if synapseadmin.IsNotFound(err) {
+	if isNotFound(err) {
 		return exitNotFound
 	}
 	return exitError
+}
+
+// isNotFound is true for Synapse's M_NOT_FOUND only, not for any 404 (a proxy
+// that doesn't route /_synapse/admin also answers 404).
+func isNotFound(err error) bool {
+	return synapseadmin.HasErrCode(err, synapseadmin.ErrCodeNotFound)
 }
 
 func (a *app) globalFlags(fs *flag.FlagSet) {
@@ -204,7 +212,7 @@ func (a *app) globalFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&a.timeout, "timeout", a.timeout, "per request timeout")
 }
 
-func (a *app) printTop() {
+func (a *app) printTop(w io.Writer) {
 	var b strings.Builder
 	for _, g := range groups() {
 		name := g.name
@@ -213,7 +221,7 @@ func (a *app) printTop() {
 		}
 		fmt.Fprintf(&b, "  %-28s %s\n", name, g.short)
 	}
-	fmt.Fprintf(a.env.Stderr, topUsage, b.String())
+	fmt.Fprintf(w, topUsage, b.String())
 }
 
 func printGroup(w io.Writer, g *group) {
@@ -314,11 +322,24 @@ func (a *app) api() (*synapseadmin.Client, error) {
 	if hc == nil {
 		hc = &http.Client{}
 	}
+	cp := *hc
 	if a.timeout > 0 {
-		cp := *hc
 		cp.Timeout = a.timeout
-		hc = &cp
 	}
+	// Never follow a redirect to another scheme or host: the client would
+	// carry the admin token along (Go keeps it for same-host redirects, even
+	// https to http).
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		first := via[0].URL
+		if req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+			return fmt.Errorf("refusing redirect from %s://%s to %s://%s", first.Scheme, first.Host, req.URL.Scheme, req.URL.Host)
+		}
+		return nil
+	}
+	hc = &cp
 	c, err := synapseadmin.New(base, tok,
 		synapseadmin.WithHTTPClient(hc),
 		synapseadmin.WithUserAgent("hsadm/"+version()))
@@ -356,6 +377,11 @@ func (a *app) token() (string, error) {
 
 // readSecret reads one line from stdin, for passwords.
 func (a *app) readSecret(what string) (string, error) {
+	if f, ok := a.env.Stdin.(*os.File); ok {
+		if st, err := f.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+			return "", fmt.Errorf("pipe the %s on stdin (typing it here would echo it)", what)
+		}
+	}
 	r := bufio.NewReader(a.env.Stdin)
 	line, err := r.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -382,6 +408,11 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // args checks the positional arg count.
 func wantArgs(args []string, n int, what string) error {
 	if len(args) != n {
+		for _, a := range args {
+			if a == "true" || a == "false" {
+				return usagef("want %s, got %d argument(s); filters like --admins take --admins=%s", what, len(args), a)
+			}
+		}
 		return usagef("want %s, got %d argument(s)", what, len(args))
 	}
 	return nil
@@ -398,11 +429,11 @@ func (t *triBool) String() string {
 }
 
 func (t *triBool) Set(s string) error {
-	switch strings.ToLower(s) {
-	case "true", "yes", "1":
+	switch s {
+	case "true":
 		v := true
 		t.v = &v
-	case "false", "no", "0":
+	case "false":
 		v := false
 		t.v = &v
 	default:

@@ -33,7 +33,7 @@ func roomsGroup() *group {
 			{
 				name:  "delete",
 				args:  "<room-id>",
-				short: "Shut down and purge a room. Needs --yes.",
+				short: "Shut down and purge a room. Needs --yes. Prints the delete ID, or with --wait the final status.",
 				flags: func(fs *flag.FlagSet) {
 					fs.Bool("yes", false, "confirm")
 					fs.Bool("block", false, "block future joins to the room")
@@ -102,8 +102,19 @@ func roomsList(ctx context.Context, a *app, fs *flag.FlagSet, args []string) err
 	return t.flush()
 }
 
+// roomID checks that s looks like a room ID; the admin API doesn't take aliases.
+func roomID(s string) error {
+	if !strings.HasPrefix(s, "!") {
+		return usagef("want a room ID (!...), not %q; aliases aren't accepted here", s)
+	}
+	return nil
+}
+
 func roomsShow(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
 	if err := wantArgs(args, 1, "<room-id>"); err != nil {
+		return err
+	}
+	if err := roomID(args[0]); err != nil {
 		return err
 	}
 	c, err := a.api()
@@ -144,6 +155,9 @@ func roomsMembers(ctx context.Context, a *app, fs *flag.FlagSet, args []string) 
 	if err := wantArgs(args, 1, "<room-id>"); err != nil {
 		return err
 	}
+	if err := roomID(args[0]); err != nil {
+		return err
+	}
 	c, err := a.api()
 	if err != nil {
 		return err
@@ -169,8 +183,8 @@ func roomsDelete(ctx context.Context, a *app, fs *flag.FlagSet, args []string) e
 		return err
 	}
 	room := args[0]
-	if !strings.HasPrefix(room, "!") {
-		return usagef("rooms delete needs a room ID (!...), not %q", room)
+	if err := roomID(room); err != nil {
+		return err
 	}
 	if !boolFlag(fs, "yes") {
 		return usagef("deleting %s cannot be undone; pass --yes", room)
@@ -181,6 +195,9 @@ func roomsDelete(ctx context.Context, a *app, fs *flag.FlagSet, args []string) e
 	}
 	if boolFlag(fs, "no-purge") && boolFlag(fs, "force-purge") {
 		return usagef("--no-purge and --force-purge conflict")
+	}
+	if str(fs, "new-room-user") == "" && (str(fs, "message") != "" || str(fs, "new-room-name") != "") {
+		return usagef("--message and --new-room-name only apply with --new-room-user")
 	}
 	c, err := a.api()
 	if err != nil {
@@ -204,6 +221,7 @@ func roomsDelete(ctx context.Context, a *app, fs *flag.FlagSet, args []string) e
 	if !boolFlag(fs, "wait") {
 		return a.done(map[string]any{"room_id": room, "delete_id": id}, "%s", id)
 	}
+	fmt.Fprintf(a.env.Stderr, "delete ID %s, waiting\n", id)
 	for {
 		st, err := c.Rooms.DeleteStatus(ctx, id)
 		if err != nil {
@@ -238,7 +256,14 @@ func roomsDeleteStatus(ctx context.Context, a *app, fs *flag.FlagSet, args []str
 	}
 	var list []synapseadmin.DeleteStatus
 	if room != "" {
+		if err := roomID(room); err != nil {
+			return err
+		}
 		list, err = c.Rooms.DeleteStatusesForRoom(ctx, room)
+		if isNotFound(err) {
+			// Synapse answers 404 when it has no delete tasks for the room.
+			list, err = nil, nil
+		}
 		if err != nil {
 			return err
 		}
@@ -262,6 +287,14 @@ func roomsDeleteStatus(ctx context.Context, a *app, fs *flag.FlagSet, args []str
 
 // printDeleteStatus prints one status (single) or a list.
 func printDeleteStatus(a *app, list []synapseadmin.DeleteStatus, single bool) error {
+	for i := range list {
+		sr := &list[i].ShutdownRoom
+		for _, p := range []*[]string{&sr.KickedUsers, &sr.FailedToKickUsers, &sr.LocalAliases} {
+			if *p == nil {
+				*p = []string{}
+			}
+		}
+	}
 	if a.json {
 		if single && len(list) == 1 {
 			return printJSON(a.env.Stdout, list[0])
@@ -279,6 +312,9 @@ func printDeleteStatus(a *app, list []synapseadmin.DeleteStatus, single bool) er
 func roomsBlock(block bool) func(context.Context, *app, *flag.FlagSet, []string) error {
 	return func(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
 		if err := wantArgs(args, 1, "<room-id>"); err != nil {
+			return err
+		}
+		if err := roomID(args[0]); err != nil {
 			return err
 		}
 		c, err := a.api()

@@ -216,9 +216,9 @@ func TestIntegration(t *testing.T) {
 		if info["media_length"] != float64(5) {
 			t.Fatalf("info %v", info)
 		}
-		var rm struct{ Local []string }
+		var rm []map[string]string
 		mustJSON(t, mustRun(t, env, "", "media", "list", "--room", cr.RoomID, "--json"), &rm)
-		if !slices.Contains(rm.Local, up.ContentURI) {
+		if !slices.ContainsFunc(rm, func(m map[string]string) bool { return m["origin"] == "local" && m["mxc"] == up.ContentURI }) {
 			t.Fatalf("room media %v", rm)
 		}
 		var mine []map[string]any

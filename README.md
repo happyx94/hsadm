@@ -30,7 +30,7 @@ export SYNAPSE_URL=https://matrix.example.org
 export SYNAPSE_TOKEN_FILE=~/.config/hsadm/token   # file holding an admin access token
 ```
 
-`SYNAPSE_TOKEN` works too. There is deliberately no flag that takes the token itself, so it doesn't end up in shell
+`SYNAPSE_TOKEN` works too (it wins over `SYNAPSE_TOKEN_FILE`; `--token-file` wins over both). There is deliberately no flag that takes the token itself, so it doesn't end up in shell
 history or `ps` output. Passwords are read from stdin for the same reason.
 
 The token must belong to a server admin. You can copy one from Element (Settings > Help & About > Access token) or
@@ -63,15 +63,17 @@ hsadm bg status
 Scripting with JSON:
 
 ```sh
-# Deactivate every user that never logged in and is older than a year.
+# Deactivate regular users that never logged in and are older than a year.
+# Appservice users also have last_seen_ts 0 and can't be told apart in this list; check before running.
 hsadm users list --order-by creation_ts --json |
   jq -r --argjson cutoff "$(( ($(date +%s) - 31536000) * 1000 ))" \
-    '.[] | select(.last_seen_ts == 0 and .creation_ts < $cutoff and .admin == false) | .name' |
+    '.[] | select(.last_seen_ts == 0 and .creation_ts < $cutoff and .admin == false and (.user_type // "") == "") | .name' |
   while read -r u; do hsadm users deactivate "$u" --yes; done
 ```
 
 Run `hsadm`, `hsadm <group>` or `hsadm <group> <command> -h` for the full list of commands and flags. Flags can go
-before or after arguments. Tri-state filters such as `--admins` take `=true` or `=false`.
+before or after arguments; put `--` before an argument that starts with `-`. Tri-state filters such as `--admins`
+take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases.
 
 ## Commands
 
