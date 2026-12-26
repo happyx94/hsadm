@@ -1,0 +1,414 @@
+// Package cli implements the hsadm commands.
+package cli
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"time"
+
+	synapseadmin "github.com/happyx94/synapse-admin-go"
+)
+
+// Version is set at build time with -ldflags "-X github.com/happyx94/hsadm/internal/cli.Version=...".
+var Version = ""
+
+// Exit codes.
+const (
+	exitOK       = 0
+	exitError    = 1
+	exitUsage    = 2
+	exitNotFound = 3
+)
+
+// Env is everything a command touches outside the process.
+type Env struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	Getenv func(string) string
+	// HTTPClient overrides the client used to reach Synapse (tests).
+	HTTPClient *http.Client
+	// Sleep overrides time.Sleep while polling (tests).
+	Sleep func(context.Context, time.Duration) error
+}
+
+// usageError makes Run print the command's usage and exit with 2.
+type usageError struct{ msg string }
+
+func (e *usageError) Error() string { return e.msg }
+
+func usagef(format string, a ...any) error { return &usageError{fmt.Sprintf(format, a...)} }
+
+// app holds global options and lazily built state for one invocation.
+type app struct {
+	env       Env
+	url       string
+	tokenFile string
+	json      bool
+	timeout   time.Duration
+	client    *synapseadmin.Client
+}
+
+// command is one leaf such as "users list".
+type command struct {
+	name  string
+	args  string // positional args for usage text
+	short string
+	flags func(fs *flag.FlagSet) // registers command flags
+	run   func(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error
+}
+
+type group struct {
+	name     string
+	aliases  []string
+	short    string
+	commands []*command
+}
+
+func groups() []*group {
+	return []*group{usersGroup(), roomsGroup(), tokensGroup(), mediaGroup(), bgGroup(), serverGroup()}
+}
+
+const topUsage = `hsadm talks to the Synapse admin API.
+
+Usage:
+  hsadm [global flags] <group> <command> [flags] [args]
+
+Groups:
+%s
+Global flags (also accepted after the command):
+  --url URL          homeserver base URL (env SYNAPSE_URL)
+  --token-file PATH  file holding an admin access token (env SYNAPSE_TOKEN_FILE)
+  --json             print JSON instead of tables
+  --timeout DUR      per request timeout (default 30s)
+
+The token is read from SYNAPSE_TOKEN, or from the token file. There is no
+flag that takes the token itself, so it never lands in shell history.
+
+Run "hsadm <group>" to list its commands, "hsadm <group> <command> -h" for flags.
+Exit codes: 0 ok, 1 error, 2 usage, 3 not found.
+`
+
+// Run executes hsadm with args (without the program name) and returns the exit code.
+func Run(ctx context.Context, args []string, env Env) int {
+	if env.Getenv == nil {
+		env.Getenv = func(string) string { return "" }
+	}
+	if env.Stdin == nil {
+		env.Stdin = strings.NewReader("")
+	}
+	if env.Sleep == nil {
+		env.Sleep = sleepCtx
+	}
+	a := &app{env: env, timeout: 30 * time.Second}
+
+	global := flag.NewFlagSet("hsadm", flag.ContinueOnError)
+	global.SetOutput(io.Discard)
+	a.globalFlags(global)
+	showVersion := global.Bool("version", false, "")
+	if err := global.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			a.printTop()
+			return exitOK
+		}
+		fmt.Fprintf(env.Stderr, "hsadm: %v\n", err)
+		return exitUsage
+	}
+	if *showVersion {
+		fmt.Fprintln(env.Stdout, "hsadm", version())
+		return exitOK
+	}
+	rest := global.Args()
+	if len(rest) == 0 || rest[0] == "help" {
+		a.printTop()
+		if len(rest) == 0 {
+			return exitUsage
+		}
+		return exitOK
+	}
+	if rest[0] == "version" {
+		fmt.Fprintln(env.Stdout, "hsadm", version())
+		return exitOK
+	}
+	g := findGroup(rest[0])
+	if g == nil {
+		fmt.Fprintf(env.Stderr, "hsadm: unknown group %q\n\n", rest[0])
+		a.printTop()
+		return exitUsage
+	}
+	if len(rest) < 2 || rest[1] == "help" || rest[1] == "-h" || rest[1] == "--help" {
+		printGroup(env.Stderr, g)
+		if len(rest) < 2 {
+			return exitUsage
+		}
+		return exitOK
+	}
+	var cmd *command
+	for _, c := range g.commands {
+		if c.name == rest[1] {
+			cmd = c
+		}
+	}
+	if cmd == nil {
+		fmt.Fprintf(env.Stderr, "hsadm: unknown command %q in %s\n\n", rest[1], g.name)
+		printGroup(env.Stderr, g)
+		return exitUsage
+	}
+
+	fs := flag.NewFlagSet("hsadm "+g.name+" "+cmd.name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	a.globalFlags(fs)
+	if cmd.flags != nil {
+		cmd.flags(fs)
+	}
+	pos, err := parseInterspersed(fs, rest[2:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printCommand(env.Stdout, g, cmd, fs)
+			return exitOK
+		}
+		fmt.Fprintf(env.Stderr, "hsadm: %v\n\n", err)
+		printCommand(env.Stderr, g, cmd, fs)
+		return exitUsage
+	}
+	err = cmd.run(ctx, a, fs, pos)
+	if err == nil {
+		return exitOK
+	}
+	var ue *usageError
+	if errors.As(err, &ue) {
+		fmt.Fprintf(env.Stderr, "hsadm: %s\n\n", ue.msg)
+		printCommand(env.Stderr, g, cmd, fs)
+		return exitUsage
+	}
+	fmt.Fprintf(env.Stderr, "hsadm: %v\n", err)
+	if synapseadmin.IsNotFound(err) {
+		return exitNotFound
+	}
+	return exitError
+}
+
+func (a *app) globalFlags(fs *flag.FlagSet) {
+	fs.StringVar(&a.url, "url", a.url, "homeserver base URL (env SYNAPSE_URL)")
+	fs.StringVar(&a.tokenFile, "token-file", a.tokenFile, "file holding an admin access token (env SYNAPSE_TOKEN_FILE)")
+	fs.BoolVar(&a.json, "json", a.json, "print JSON instead of tables")
+	fs.DurationVar(&a.timeout, "timeout", a.timeout, "per request timeout")
+}
+
+func (a *app) printTop() {
+	var b strings.Builder
+	for _, g := range groups() {
+		name := g.name
+		if len(g.aliases) > 0 {
+			name += " (" + strings.Join(g.aliases, ", ") + ")"
+		}
+		fmt.Fprintf(&b, "  %-28s %s\n", name, g.short)
+	}
+	fmt.Fprintf(a.env.Stderr, topUsage, b.String())
+}
+
+func printGroup(w io.Writer, g *group) {
+	fmt.Fprintf(w, "Usage: hsadm %s <command> [flags] [args]\n\nCommands:\n", g.name)
+	for _, c := range g.commands {
+		fmt.Fprintf(w, "  %-22s %s\n", c.name, c.short)
+	}
+}
+
+func printCommand(w io.Writer, g *group, c *command, fs *flag.FlagSet) {
+	fmt.Fprintf(w, "Usage: hsadm %s %s [flags] %s\n\n%s\n", g.name, c.name, c.args, c.short)
+	var lines []string
+	fs.VisitAll(func(f *flag.Flag) {
+		switch f.Name {
+		case "url", "token-file", "json", "timeout":
+			return
+		}
+		name, usage := flag.UnquoteUsage(f)
+		line := "  --" + f.Name
+		if name != "" {
+			line += " " + name
+		}
+		lines = append(lines, fmt.Sprintf("%-26s %s", line, usage))
+	})
+	if len(lines) > 0 {
+		sort.Strings(lines)
+		fmt.Fprintf(w, "\nFlags:\n%s\n", strings.Join(lines, "\n"))
+	}
+}
+
+func findGroup(name string) *group {
+	for _, g := range groups() {
+		if g.name == name {
+			return g
+		}
+		for _, al := range g.aliases {
+			if al == name {
+				return g
+			}
+		}
+	}
+	return nil
+}
+
+// parseInterspersed parses flags that may appear before, between or after
+// positional args. Everything after a literal "--" is positional.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var tail []string
+	for i, s := range args {
+		if s == "--" {
+			tail = append([]string(nil), args[i+1:]...)
+			args = args[:i]
+			break
+		}
+	}
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			break
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	return append(pos, tail...), nil
+}
+
+func version() string {
+	if Version != "" {
+		return Version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
+
+// api returns the Synapse client, built on first use from flags and env.
+func (a *app) api() (*synapseadmin.Client, error) {
+	if a.client != nil {
+		return a.client, nil
+	}
+	base := a.url
+	if base == "" {
+		base = a.env.Getenv("SYNAPSE_URL")
+	}
+	if base == "" {
+		return nil, errors.New("no homeserver URL: set SYNAPSE_URL or pass --url")
+	}
+	tok, err := a.token()
+	if err != nil {
+		return nil, err
+	}
+	hc := a.env.HTTPClient
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	if a.timeout > 0 {
+		cp := *hc
+		cp.Timeout = a.timeout
+		hc = &cp
+	}
+	c, err := synapseadmin.New(base, tok,
+		synapseadmin.WithHTTPClient(hc),
+		synapseadmin.WithUserAgent("hsadm/"+version()))
+	if err != nil {
+		return nil, err
+	}
+	a.client = c
+	return c, nil
+}
+
+func (a *app) token() (string, error) {
+	if t := strings.TrimSpace(a.env.Getenv("SYNAPSE_TOKEN")); t != "" && a.tokenFile == "" {
+		return t, nil
+	}
+	path := a.tokenFile
+	if path == "" {
+		path = a.env.Getenv("SYNAPSE_TOKEN_FILE")
+	}
+	if path == "" {
+		return "", errors.New("no access token: set SYNAPSE_TOKEN or SYNAPSE_TOKEN_FILE, or pass --token-file")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading token file: %w", err)
+	}
+	t := strings.TrimSpace(string(b))
+	if t == "" {
+		return "", fmt.Errorf("token file %s is empty", path)
+	}
+	if strings.ContainsAny(t, " \t\r\n") {
+		return "", fmt.Errorf("token file %s should hold only the token", path)
+	}
+	return t, nil
+}
+
+// readSecret reads one line from stdin, for passwords.
+func (a *app) readSecret(what string) (string, error) {
+	r := bufio.NewReader(a.env.Stdin)
+	line, err := r.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("reading %s from stdin: %w", what, err)
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if line == "" {
+		return "", fmt.Errorf("no %s on stdin", what)
+	}
+	return line, nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// args checks the positional arg count.
+func wantArgs(args []string, n int, what string) error {
+	if len(args) != n {
+		return usagef("want %s, got %d argument(s)", what, len(args))
+	}
+	return nil
+}
+
+// triBool is a flag that is unset, true or false.
+type triBool struct{ v *bool }
+
+func (t *triBool) String() string {
+	if t == nil || t.v == nil {
+		return ""
+	}
+	return fmt.Sprint(*t.v)
+}
+
+func (t *triBool) Set(s string) error {
+	switch strings.ToLower(s) {
+	case "true", "yes", "1":
+		v := true
+		t.v = &v
+	case "false", "no", "0":
+		v := false
+		t.v = &v
+	default:
+		return fmt.Errorf("want true or false, got %q", s)
+	}
+	return nil
+}
+
+func (t *triBool) IsBoolFlag() bool { return true }

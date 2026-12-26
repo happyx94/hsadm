@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ["1.23", "stable"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go vet -tags integration ./...
+      - run: go test -race -count=1 ./...
+      - name: Cross build
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -o /dev/null . || exit 1
+          done
+
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [sqlite, postgres]
+    env:
+      SYNAPSE_IMAGE: matrixdotorg/synapse:v1.167.1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Start Postgres
+        if: matrix.db == 'postgres'
+        run: |
+          docker run -d --name pg --network host \
+            -e POSTGRES_USER=synapse -e POSTGRES_PASSWORD=synapse -e POSTGRES_DB=synapse \
+            -e POSTGRES_INITDB_ARGS="--encoding=UTF8 --lc-collate=C --lc-ctype=C" \
+            postgres:17
+          for i in $(seq 1 30); do
+            docker exec pg pg_isready -U synapse && break
+            sleep 2
+          done
+      - name: Start Synapse
+        run: |
+          mkdir -p synapse-data
+          docker run --rm -v "$PWD/synapse-data:/data" \
+            -e SYNAPSE_SERVER_NAME=example.test -e SYNAPSE_REPORT_STATS=no \
+            "$SYNAPSE_IMAGE" generate
+          if [ "${{ matrix.db }}" = postgres ]; then
+            sudo python3 - <<'PY'
+          import re
+          p = "synapse-data/homeserver.yaml"
+          s = open(p).read()
+          db = ("database:\n  name: psycopg2\n  args:\n    user: synapse\n    password: synapse\n"
+                "    database: synapse\n    host: 127.0.0.1\n    port: 5432\n")
+          s = re.sub(r"database:\n(?:  .*\n)+", db, s, count=1)
+          open(p, "w").write(s)
+          PY
+          fi
+          docker run -d --name synapse --network host -v "$PWD/synapse-data:/data" "$SYNAPSE_IMAGE"
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8008/health && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8008/health
+      - name: Create admin and log in
+        run: |
+          PW="$(openssl rand -hex 16)"
+          echo "::add-mask::$PW"
+          docker exec synapse register_new_matrix_user -c /data/homeserver.yaml \
+            -u admin -p "$PW" -a http://localhost:8008 >/dev/null
+          TOKEN="$(curl -fsS -X POST http://127.0.0.1:8008/_matrix/client/v3/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"admin\"},\"password\":\"$PW\"}" \
+            | jq -r .access_token)"
+          test -n "$TOKEN" && test "$TOKEN" != null
+          echo "::add-mask::$TOKEN"
+          echo "SYNAPSE_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      - name: Integration tests
+        env:
+          SYNAPSE_URL: http://127.0.0.1:8008
+        run: go test -tags integration -count=1 -v -run TestIntegration ./...
+      - name: Binary smoke test
+        env:
+          SYNAPSE_URL: http://127.0.0.1:8008
+        run: |
+          go build -o hsadm .
+          ./hsadm server version
+          ./hsadm users list
+          ./hsadm users list --json | jq -e 'map(select(.name == "@admin:example.test")) | length == 1'
+          printf '%s' "$SYNAPSE_TOKEN" > tok && chmod 600 tok
+          env -u SYNAPSE_TOKEN ./hsadm --token-file tok bg status
+          set +e
+          ./hsadm users show @nobody:example.test; code=$?
+          set -e
+          test "$code" = 3
+      - name: Synapse logs
+        if: failure()
+        run: docker logs synapse 2>&1 | tail -200

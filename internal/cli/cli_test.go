@@ -1,0 +1,501 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const testToken = "syt_test_token_value"
+
+type req struct {
+	method, path, query, body, auth string
+}
+
+// fake is a minimal Synapse admin API. Routes are "METHOD /escaped/path".
+type fake struct {
+	t      *testing.T
+	mu     sync.Mutex
+	reqs   []req
+	routes map[string]func(w http.ResponseWriter, r *http.Request)
+	srv    *httptest.Server
+}
+
+func newFake(t *testing.T) *fake {
+	f := &fake{t: t, routes: map[string]func(http.ResponseWriter, *http.Request){}}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.reqs = append(f.reqs, req{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, string(b), r.Header.Get("Authorization")})
+		h := f.routes[r.Method+" "+r.URL.EscapedPath()]
+		f.mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		if h == nil {
+			w.WriteHeader(404)
+			io.WriteString(w, `{"errcode":"M_NOT_FOUND","error":"no route"}`)
+			return
+		}
+		h(w, r)
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fake) on(route string, status int, body string) {
+	f.routes[route] = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
+}
+
+func (f *fake) requests() []req {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]req(nil), f.reqs...)
+}
+
+type result struct {
+	code           int
+	stdout, stderr string
+}
+
+func (f *fake) run(t *testing.T, stdin string, args ...string) result {
+	t.Helper()
+	env := map[string]string{"SYNAPSE_URL": f.srv.URL, "SYNAPSE_TOKEN": testToken}
+	return runWith(t, env, stdin, args...)
+}
+
+func runWith(t *testing.T, env map[string]string, stdin string, args ...string) result {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := Run(context.Background(), args, Env{
+		Stdin:  strings.NewReader(stdin),
+		Stdout: &out,
+		Stderr: &errb,
+		Getenv: func(k string) string { return env[k] },
+		Sleep:  func(context.Context, time.Duration) error { return nil },
+	})
+	return result{code, out.String(), errb.String()}
+}
+
+func TestUsageAndVersion(t *testing.T) {
+	cases := []struct {
+		args []string
+		code int
+	}{
+		{nil, exitUsage},
+		{[]string{"help"}, exitOK},
+		{[]string{"--help"}, exitOK},
+		{[]string{"nope"}, exitUsage},
+		{[]string{"users"}, exitUsage},
+		{[]string{"users", "nope"}, exitUsage},
+		{[]string{"users", "show"}, exitUsage},
+		{[]string{"users", "show", "-h"}, exitOK},
+		{[]string{"users", "list", "--bogus"}, exitUsage},
+	}
+	for _, c := range cases {
+		r := runWith(t, nil, "", c.args...)
+		if r.code != c.code {
+			t.Errorf("%v: code %d, want %d (stderr %q)", c.args, r.code, c.code, r.stderr)
+		}
+	}
+	r := runWith(t, nil, "", "version")
+	if r.code != 0 || !strings.HasPrefix(r.stdout, "hsadm ") {
+		t.Fatalf("version: %+v", r)
+	}
+	r = runWith(t, nil, "", "--version")
+	if r.code != 0 || !strings.HasPrefix(r.stdout, "hsadm ") {
+		t.Fatalf("--version: %+v", r)
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	r := runWith(t, nil, "", "server", "version")
+	if r.code != exitError || !strings.Contains(r.stderr, "SYNAPSE_URL") {
+		t.Fatalf("no url: %+v", r)
+	}
+	r = runWith(t, map[string]string{"SYNAPSE_URL": "https://example.org"}, "", "server", "version")
+	if r.code != exitError || !strings.Contains(r.stderr, "SYNAPSE_TOKEN") {
+		t.Fatalf("no token: %+v", r)
+	}
+	empty := filepath.Join(t.TempDir(), "tok")
+	os.WriteFile(empty, []byte("\n"), 0o600)
+	r = runWith(t, map[string]string{"SYNAPSE_URL": "https://example.org"}, "", "server", "version", "--token-file", empty)
+	if r.code != exitError || !strings.Contains(r.stderr, "empty") {
+		t.Fatalf("empty token file: %+v", r)
+	}
+}
+
+func TestTokenFileWinsOverEnvAndIsTrimmed(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v1/server_version", 200, `{"server_version":"1.167.1"}`)
+	path := filepath.Join(t.TempDir(), "tok")
+	os.WriteFile(path, []byte("from_file\n"), 0o600)
+	r := runWith(t, map[string]string{"SYNAPSE_URL": f.srv.URL, "SYNAPSE_TOKEN": "from_env"}, "",
+		"--token-file", path, "server", "version")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "1.167.1" {
+		t.Fatalf("%+v", r)
+	}
+	if got := f.requests()[0].auth; got != "Bearer from_file" {
+		t.Fatalf("auth = %q", got)
+	}
+	// SYNAPSE_TOKEN_FILE from env also works.
+	r = runWith(t, map[string]string{"SYNAPSE_URL": f.srv.URL, "SYNAPSE_TOKEN_FILE": path}, "", "server", "version")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestErrorsDoNotLeakToken(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v1/server_version", 401, `{"errcode":"M_UNKNOWN_TOKEN","error":"Invalid access token passed."}`)
+	r := f.run(t, "", "server", "version")
+	if r.code != exitError || !strings.Contains(r.stderr, "M_UNKNOWN_TOKEN") {
+		t.Fatalf("%+v", r)
+	}
+	if strings.Contains(r.stderr+r.stdout, testToken) {
+		t.Fatal("token printed")
+	}
+}
+
+func TestUsersListPaginatesAndLimits(t *testing.T) {
+	f := newFake(t)
+	f.routes["GET /_synapse/admin/v2/users"] = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("from") == "" {
+			io.WriteString(w, `{"users":[{"name":"@a:example.org","admin":true,"creation_ts":1700000000000},{"name":"@b:example.org"}],"next_token":"2","total":3}`)
+			return
+		}
+		io.WriteString(w, `{"users":[{"name":"@c:example.org","deactivated":true}],"total":3}`)
+	}
+	r := f.run(t, "", "users", "list", "--json", "--deactivated", "--admins=false")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	var users []map[string]any
+	if err := json.Unmarshal([]byte(r.stdout), &users); err != nil || len(users) != 3 {
+		t.Fatalf("users = %v, %v (%s)", users, err, r.stdout)
+	}
+	q := f.requests()[0].query
+	if !strings.Contains(q, "deactivated=true") || !strings.Contains(q, "admins=false") {
+		t.Fatalf("query = %q", q)
+	}
+
+	f.reqs = nil
+	r = f.run(t, "", "users", "list", "--limit", "1")
+	if r.code != 0 || len(f.requests()) != 1 || !strings.Contains(f.requests()[0].query, "limit=1") {
+		t.Fatalf("limit: %+v %v", r, f.requests())
+	}
+	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "USER") || !strings.Contains(lines[1], "@a:example.org") ||
+		!strings.Contains(lines[1], "2023-11-14") {
+		t.Fatalf("table:\n%s", r.stdout)
+	}
+}
+
+func TestEmptyListIsJSONArray(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v2/users", 200, `{"users":[],"total":0}`)
+	r := f.run(t, "", "users", "list", "--json")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "[]" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestUsersShowNotFoundExit3(t *testing.T) {
+	f := newFake(t)
+	r := f.run(t, "", "users", "show", "@nobody:example.org")
+	if r.code != exitNotFound {
+		t.Fatalf("%+v", r)
+	}
+	if p := f.requests()[0].path; p != "/_synapse/admin/v2/users/@nobody:example.org" {
+		t.Fatalf("path %q", p)
+	}
+}
+
+func TestFlagsAfterArgs(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v2/users/@a:example.org", 200, `{"name":"@a:example.org","displayname":"A"}`)
+	r := f.run(t, "", "users", "show", "@a:example.org", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"displayname": "A"`) {
+		t.Fatalf("%+v", r)
+	}
+	r = f.run(t, "", "users", "show", "@a:example.org")
+	if r.code != 0 || !strings.Contains(r.stdout, "display name:") {
+		t.Fatalf("%+v", r)
+	}
+	// "--" ends flags.
+	r = f.run(t, "", "users", "show", "--", "--json")
+	if r.code != exitNotFound {
+		t.Fatalf("after --: %+v", r)
+	}
+}
+
+func TestUsersCreate(t *testing.T) {
+	f := newFake(t)
+	f.on("PUT /_synapse/admin/v2/users/@new:example.org", 201, `{"name":"@new:example.org","admin":true}`)
+	r := f.run(t, "s3cret pass\n", "users", "create", "@new:example.org", "--password-stdin", "--admin", "--displayname", "New")
+	if r.code != 0 || !strings.Contains(r.stdout, "created @new:example.org") {
+		t.Fatalf("%+v", r)
+	}
+	reqs := f.requests()
+	if len(reqs) != 2 || reqs[0].method != "GET" || reqs[1].method != "PUT" {
+		t.Fatalf("reqs %v", reqs)
+	}
+	var body map[string]any
+	json.Unmarshal([]byte(reqs[1].body), &body)
+	if body["password"] != "s3cret pass" || body["admin"] != true || body["displayname"] != "New" {
+		t.Fatalf("body %v", body)
+	}
+	if strings.Contains(r.stdout+r.stderr, "s3cret") {
+		t.Fatal("password printed")
+	}
+
+	f.on("GET /_synapse/admin/v2/users/@old:example.org", 200, `{"name":"@old:example.org"}`)
+	r = f.run(t, "", "users", "create", "@old:example.org")
+	if r.code != exitError || !strings.Contains(r.stderr, "already exists") {
+		t.Fatalf("exists: %+v", r)
+	}
+	r = f.run(t, "", "users", "create", "@x:example.org", "--password-stdin")
+	if r.code != exitError || !strings.Contains(r.stderr, "no password") {
+		t.Fatalf("no stdin: %+v", r)
+	}
+}
+
+func TestResetPassword(t *testing.T) {
+	f := newFake(t)
+	f.on("POST /_synapse/admin/v1/reset_password/@a:example.org", 200, `{}`)
+	r := f.run(t, "new pw\r\n", "users", "reset-password", "@a:example.org", "--keep-devices")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	var body map[string]any
+	json.Unmarshal([]byte(f.requests()[0].body), &body)
+	if body["new_password"] != "new pw" || body["logout_devices"] != false {
+		t.Fatalf("body %v", body)
+	}
+	r = f.run(t, "", "users", "reset-password", "@a:example.org")
+	if r.code != exitError || len(f.requests()) != 1 {
+		t.Fatalf("empty stdin: %+v", r)
+	}
+}
+
+func TestDestructiveNeedsYes(t *testing.T) {
+	f := newFake(t)
+	for _, args := range [][]string{
+		{"users", "deactivate", "@a:example.org"},
+		{"rooms", "delete", "!r:example.org"},
+		{"tokens", "delete", "abc"},
+		{"media", "delete", "mxc://example.org/abc"},
+		{"media", "delete-before", "--before", "90d"},
+		{"media", "purge-remote", "--before", "30d"},
+	} {
+		r := f.run(t, "", args...)
+		if r.code != exitUsage || !strings.Contains(r.stderr, "--yes") {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+	if n := len(f.requests()); n != 0 {
+		t.Fatalf("%d requests made without --yes", n)
+	}
+}
+
+func TestDeactivate(t *testing.T) {
+	f := newFake(t)
+	f.on("POST /_synapse/admin/v1/deactivate/@a:example.org", 200, `{"id_server_unbind_result":"success"}`)
+	r := f.run(t, "", "users", "deactivate", "@a:example.org", "--erase", "--yes", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"erased": true`) {
+		t.Fatalf("%+v", r)
+	}
+	if !strings.Contains(f.requests()[0].body, `"erase":true`) {
+		t.Fatalf("body %s", f.requests()[0].body)
+	}
+}
+
+func TestRoomsDeleteWait(t *testing.T) {
+	f := newFake(t)
+	f.on("DELETE /_synapse/admin/v2/rooms/%21r:example.org", 200, `{"delete_id":"del1"}`)
+	n := 0
+	f.routes["GET /_synapse/admin/v2/rooms/delete_status/del1"] = func(w http.ResponseWriter, r *http.Request) {
+		n++
+		st := "active"
+		if n >= 3 {
+			st = "complete"
+		}
+		io.WriteString(w, `{"delete_id":"del1","room_id":"!r:example.org","status":"`+st+`","shutdown_room":{"kicked_users":["@a:example.org"]}}`)
+	}
+	r := f.run(t, "", "rooms", "delete", "!r:example.org", "--yes", "--block", "--no-purge", "--wait")
+	if r.code != 0 || n != 3 || !strings.Contains(r.stdout, "complete") {
+		t.Fatalf("n=%d %+v", n, r)
+	}
+	var body map[string]any
+	json.Unmarshal([]byte(f.requests()[0].body), &body)
+	if body["block"] != true || body["purge"] != false {
+		t.Fatalf("body %v", body)
+	}
+
+	f.routes["GET /_synapse/admin/v2/rooms/delete_status/del1"] = func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"delete_id":"del1","status":"failed","error":"boom"}`)
+	}
+	r = f.run(t, "", "rooms", "delete", "!r:example.org", "--yes", "--wait", "--json")
+	if r.code != exitError || !strings.Contains(r.stderr, "boom") || !strings.Contains(r.stdout, `"status": "failed"`) {
+		t.Fatalf("failed: %+v", r)
+	}
+
+	r = f.run(t, "", "rooms", "delete", "#alias:example.org", "--yes")
+	if r.code != exitUsage {
+		t.Fatalf("alias: %+v", r)
+	}
+	r = f.run(t, "", "rooms", "delete", "!r:example.org", "--yes")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "del1" {
+		t.Fatalf("no wait: %+v", r)
+	}
+}
+
+func TestRoomsListAndDeleteStatusByRoom(t *testing.T) {
+	f := newFake(t)
+	f.routes["GET /_synapse/admin/v1/rooms"] = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("from") == "" {
+			io.WriteString(w, `{"rooms":[{"room_id":"!a:example.org","name":"A","joined_members":2}],"next_batch":1,"total_rooms":2}`)
+			return
+		}
+		io.WriteString(w, `{"rooms":[{"room_id":"!b:example.org","name":"B"}],"total_rooms":2}`)
+	}
+	r := f.run(t, "", "rooms", "list", "--search", "a", "--public=true")
+	if r.code != 0 || !strings.Contains(r.stdout, "!a:example.org") || !strings.Contains(r.stdout, "!b:example.org") {
+		t.Fatalf("%+v", r)
+	}
+	if q := f.requests()[0].query; !strings.Contains(q, "search_term=a") || !strings.Contains(q, "public_rooms=true") {
+		t.Fatalf("query %q", q)
+	}
+	f.on("GET /_synapse/admin/v2/rooms/%21a:example.org/delete_status", 200, `{"results":[{"delete_id":"d1","status":"complete"},{"delete_id":"d2","status":"failed"}]}`)
+	r = f.run(t, "", "rooms", "delete-status", "--room", "!a:example.org", "--json")
+	var list []map[string]any
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &list) != nil || len(list) != 2 || list[0]["room_id"] != "!a:example.org" {
+		t.Fatalf("%+v", r)
+	}
+	r = f.run(t, "", "rooms", "delete-status")
+	if r.code != exitUsage {
+		t.Fatalf("no args: %+v", r)
+	}
+}
+
+func TestTokens(t *testing.T) {
+	f := newFake(t)
+	f.on("POST /_synapse/admin/v1/registration_tokens/new", 200, `{"token":"abcd","uses_allowed":5,"pending":0,"completed":0,"expiry_time":null}`)
+	r := f.run(t, "", "tokens", "create", "--uses", "5", "--expires", "7d")
+	if r.code != 0 || !strings.Contains(r.stdout, "abcd") || !strings.Contains(r.stdout, "never") {
+		t.Fatalf("%+v", r)
+	}
+	var body map[string]any
+	json.Unmarshal([]byte(f.requests()[0].body), &body)
+	exp, _ := body["expiry_time"].(float64)
+	want := float64(time.Now().Add(7 * 24 * time.Hour).UnixMilli())
+	if body["uses_allowed"] != float64(5) || exp < want-60000 || exp > want+60000 {
+		t.Fatalf("body %v", body)
+	}
+
+	f.on("PUT /_synapse/admin/v1/registration_tokens/abcd", 200, `{"token":"abcd","uses_allowed":null,"pending":0,"completed":1,"expiry_time":null}`)
+	r = f.run(t, "", "tokens", "update", "abcd", "--uses", "unlimited", "--expires", "never", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"uses_allowed": null`) {
+		t.Fatalf("%+v", r)
+	}
+	if b := f.requests()[1].body; !strings.Contains(b, `"uses_allowed":null`) || !strings.Contains(b, `"expiry_time":null`) {
+		t.Fatalf("update body %s", b)
+	}
+	r = f.run(t, "", "tokens", "update", "abcd")
+	if r.code != exitUsage {
+		t.Fatalf("empty update: %+v", r)
+	}
+	r = f.run(t, "", "tokens", "create", "--token", "x", "--length", "8")
+	if r.code != exitUsage {
+		t.Fatalf("conflict: %+v", r)
+	}
+}
+
+func TestMedia(t *testing.T) {
+	f := newFake(t)
+	f.on("POST /_synapse/admin/v1/media/quarantine/example.org/aaa", 200, `{}`)
+	f.on("POST /_synapse/admin/v1/media/quarantine/other.org/bbb", 200, `{}`)
+	r := f.run(t, "", "media", "quarantine", "mxc://example.org/aaa", "mxc://other.org/bbb")
+	if r.code != 0 || strings.Count(r.stdout, "quarantined") != 2 {
+		t.Fatalf("%+v", r)
+	}
+	r = f.run(t, "", "media", "quarantine", "https://example.org/aaa")
+	if r.code != exitUsage {
+		t.Fatalf("bad mxc: %+v", r)
+	}
+
+	f.on("GET /_synapse/admin/v1/users/@a:example.org/media", 200, `{"media":[{"media_id":"m1","media_length":2048,"upload_name":"cat.png"}],"total":1}`)
+	r = f.run(t, "", "media", "list", "--user", "@a:example.org")
+	if r.code != 0 || !strings.Contains(r.stdout, "2.0 KiB") || !strings.Contains(r.stdout, "cat.png") {
+		t.Fatalf("user media: %+v", r)
+	}
+	f.on("GET /_synapse/admin/v1/room/%21r:example.org/media", 200, `{"local":["mxc://example.org/l1"],"remote":[]}`)
+	r = f.run(t, "", "media", "list", "--room", "!r:example.org", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"remote": []`) {
+		t.Fatalf("room media: %+v", r)
+	}
+	r = f.run(t, "", "media", "list")
+	if r.code != exitUsage {
+		t.Fatalf("no target: %+v", r)
+	}
+
+	f.on("POST /_synapse/admin/v1/media/delete", 200, `{"deleted_media":["x"],"total":1}`)
+	r = f.run(t, "", "media", "delete-before", "--before", "2024-01-01", "--size-gt", "10", "--include-avatars", "--yes")
+	if r.code != 0 || !strings.Contains(r.stdout, "deleted 1") {
+		t.Fatalf("delete-before: %+v", r)
+	}
+	q := f.requests()[len(f.requests())-1].query
+	if !strings.Contains(q, "before_ts=1704067200000") || !strings.Contains(q, "keep_profiles=false") || !strings.Contains(q, "size_gt=10") {
+		t.Fatalf("query %q", q)
+	}
+}
+
+func TestBackgroundUpdates(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v1/background_updates/status", 200, `{"enabled":true,"current_updates":{"main":{"name":"populate_x","total_item_count":50,"total_duration_ms":1000,"average_items_per_ms":0.05}}}`)
+	r := f.run(t, "", "bg", "status")
+	if r.code != 0 || !strings.Contains(r.stdout, "enabled: yes") || !strings.Contains(r.stdout, "populate_x") {
+		t.Fatalf("%+v", r)
+	}
+	f.on("POST /_synapse/admin/v1/background_updates/enabled", 200, `{"enabled":false}`)
+	r = f.run(t, "", "background-updates", "disable", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"enabled": false`) || !strings.Contains(f.requests()[1].body, `"enabled":false`) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestParseWhen(t *testing.T) {
+	now := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC)
+	cases := map[string]time.Time{
+		"2026-01-01":           time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		"2026-01-01T05:00:00Z": time.Date(2026, 1, 1, 5, 0, 0, 0, time.UTC),
+		"1767225600000":        time.UnixMilli(1767225600000),
+		"2d":                   now.Add(-48 * time.Hour),
+		"90m":                  now.Add(-90 * time.Minute),
+	}
+	for in, want := range cases {
+		got, err := parseAgo(in, now)
+		if err != nil || !got.Equal(want) {
+			t.Errorf("parseAgo(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	if got, _ := parseWhen("1d", now); !got.Equal(now.Add(24 * time.Hour)) {
+		t.Errorf("parseWhen 1d = %v", got)
+	}
+	for _, bad := range []string{"", "soon", "-3d", "-1h", "12.5.3"} {
+		if _, err := parseAgo(bad, now); err == nil {
+			t.Errorf("parseAgo(%q) accepted", bad)
+		}
+	}
+}

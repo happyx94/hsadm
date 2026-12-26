@@ -1,0 +1,267 @@
+//go:build integration
+
+package cli
+
+// Runs hsadm commands against a real Synapse. CI starts one in Docker; see
+// .github/workflows/ci.yml. Locally:
+//
+//	SYNAPSE_URL=http://127.0.0.1:8008 SYNAPSE_TOKEN=... go test -tags integration ./...
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func itEnv(t *testing.T) map[string]string {
+	t.Helper()
+	base, tok := os.Getenv("SYNAPSE_URL"), os.Getenv("SYNAPSE_TOKEN")
+	if base == "" || tok == "" {
+		t.Skip("SYNAPSE_URL and SYNAPSE_TOKEN not set")
+	}
+	return map[string]string{"SYNAPSE_URL": base, "SYNAPSE_TOKEN": tok}
+}
+
+// itRun runs hsadm with real sleeps and HTTP.
+func itRun(t *testing.T, env map[string]string, stdin string, args ...string) result {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := Run(context.Background(), args, Env{
+		Stdin:  strings.NewReader(stdin),
+		Stdout: &out,
+		Stderr: &errb,
+		Getenv: func(k string) string { return env[k] },
+	})
+	return result{code, out.String(), errb.String()}
+}
+
+func mustRun(t *testing.T, env map[string]string, stdin string, args ...string) string {
+	t.Helper()
+	r := itRun(t, env, stdin, args...)
+	if r.code != 0 {
+		t.Fatalf("hsadm %s: exit %d\nstdout: %s\nstderr: %s", strings.Join(args, " "), r.code, r.stdout, r.stderr)
+	}
+	return r.stdout
+}
+
+func mustJSON(t *testing.T, s string, v any) {
+	t.Helper()
+	if err := json.Unmarshal([]byte(s), v); err != nil {
+		t.Fatalf("bad JSON %q: %v", s, err)
+	}
+}
+
+func client(t *testing.T, env map[string]string, method, path, ctype string, body []byte, out any) {
+	t.Helper()
+	req, _ := http.NewRequest(method, strings.TrimRight(env["SYNAPSE_URL"], "/")+path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+env["SYNAPSE_TOKEN"])
+	req.Header.Set("Content-Type", ctype)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		var b bytes.Buffer
+		b.ReadFrom(resp.Body)
+		t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, b.String())
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestIntegration(t *testing.T) {
+	env := itEnv(t)
+
+	var ver map[string]string
+	mustJSON(t, mustRun(t, env, "", "server", "version", "--json"), &ver)
+	if ver["server_version"] == "" {
+		t.Fatalf("version %v", ver)
+	}
+	t.Logf("synapse %s", ver["server_version"])
+
+	var who struct {
+		UserID string `json:"user_id"`
+	}
+	client(t, env, "GET", "/_matrix/client/v3/account/whoami", "application/json", nil, &who)
+	server := who.UserID[strings.Index(who.UserID, ":")+1:]
+	stamp := time.Now().UnixNano()
+
+	t.Run("users", func(t *testing.T) {
+		uid := fmt.Sprintf("@hs%d:%s", stamp, server)
+		if r := itRun(t, env, "", "users", "show", uid); r.code != exitNotFound {
+			t.Fatalf("show missing: %+v", r)
+		}
+		mustRun(t, env, "first-pass\n", "users", "create", uid, "--password-stdin", "--displayname", "CLI Test")
+		if r := itRun(t, env, "", "users", "create", uid); r.code != exitError {
+			t.Fatalf("create twice: %+v", r)
+		}
+		var u map[string]any
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["displayname"] != "CLI Test" || u["admin"] != false {
+			t.Fatalf("user %v", u)
+		}
+		var list []map[string]any
+		mustJSON(t, mustRun(t, env, "", "users", "list", "--user-id", fmt.Sprint(stamp), "--json"), &list)
+		if len(list) != 1 || list[0]["name"] != uid {
+			t.Fatalf("list %v", list)
+		}
+		mustRun(t, env, "", "users", "set-admin", uid, "true")
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["admin"] != true {
+			t.Fatalf("not admin after set-admin: %v", u)
+		}
+		mustRun(t, env, "", "users", "set-admin", uid, "false")
+
+		// The new password must work for login.
+		mustRun(t, env, "second-pass\n", "users", "reset-password", uid)
+		login, _ := json.Marshal(map[string]any{
+			"type":       "m.login.password",
+			"identifier": map[string]string{"type": "m.id.user", "user": uid},
+			"password":   "second-pass",
+		})
+		resp, err := http.Post(strings.TrimRight(env["SYNAPSE_URL"], "/")+"/_matrix/client/v3/login", "application/json", bytes.NewReader(login))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("login with new password: %d", resp.StatusCode)
+		}
+		var devs []map[string]any
+		mustJSON(t, mustRun(t, env, "", "users", "devices", uid, "--json"), &devs)
+		if len(devs) != 1 {
+			t.Fatalf("devices %v", devs)
+		}
+
+		mustRun(t, env, "", "users", "deactivate", uid, "--yes")
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["deactivated"] != true {
+			t.Fatalf("not deactivated: %v", u)
+		}
+	})
+
+	t.Run("tokens", func(t *testing.T) {
+		tok := fmt.Sprintf("hs%d", stamp)
+		var created map[string]any
+		mustJSON(t, mustRun(t, env, "", "tokens", "create", "--token", tok, "--uses", "3", "--expires", "7d", "--json"), &created)
+		if created["token"] != tok || created["uses_allowed"] != float64(3) || created["expiry_time"] == nil {
+			t.Fatalf("created %v", created)
+		}
+		var upd map[string]any
+		mustJSON(t, mustRun(t, env, "", "tokens", "update", tok, "--uses", "unlimited", "--expires", "never", "--json"), &upd)
+		if upd["uses_allowed"] != nil || upd["expiry_time"] != nil {
+			t.Fatalf("updated %v", upd)
+		}
+		var list []map[string]any
+		mustJSON(t, mustRun(t, env, "", "tokens", "list", "--valid=true", "--json"), &list)
+		if !slices.ContainsFunc(list, func(m map[string]any) bool { return m["token"] == tok }) {
+			t.Fatalf("token missing from list %v", list)
+		}
+		mustRun(t, env, "", "tokens", "delete", tok, "--yes")
+		if r := itRun(t, env, "", "tokens", "show", tok); r.code != exitNotFound {
+			t.Fatalf("show deleted: %+v", r)
+		}
+	})
+
+	t.Run("rooms and media", func(t *testing.T) {
+		alias := fmt.Sprintf("hs%d", stamp)
+		var cr struct {
+			RoomID string `json:"room_id"`
+		}
+		client(t, env, "POST", "/_matrix/client/v3/createRoom", "application/json",
+			[]byte(`{"name":"CLI Integration","room_alias_name":"`+alias+`","preset":"public_chat"}`), &cr)
+		var up struct {
+			ContentURI string `json:"content_uri"`
+		}
+		client(t, env, "POST", "/_matrix/media/v3/upload?filename=hs.txt", "text/plain", []byte("hello"), &up)
+		msg, _ := json.Marshal(map[string]any{"msgtype": "m.file", "body": "hs.txt", "url": up.ContentURI})
+		client(t, env, "PUT", "/_matrix/client/v3/rooms/"+cr.RoomID+"/send/m.room.message/txn"+alias, "application/json", msg, nil)
+
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			var rooms []map[string]any
+			mustJSON(t, mustRun(t, env, "", "rooms", "list", "--search", alias, "--json"), &rooms)
+			if len(rooms) == 1 && rooms[0]["room_id"] == cr.RoomID {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("room never listed: %v", rooms)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		var room map[string]any
+		mustJSON(t, mustRun(t, env, "", "rooms", "show", cr.RoomID, "--json"), &room)
+		if room["name"] != "CLI Integration" {
+			t.Fatalf("room %v", room)
+		}
+		var members []string
+		mustJSON(t, mustRun(t, env, "", "rooms", "members", cr.RoomID, "--json"), &members)
+		if !slices.Contains(members, who.UserID) {
+			t.Fatalf("members %v", members)
+		}
+
+		var info map[string]any
+		mustJSON(t, mustRun(t, env, "", "media", "info", up.ContentURI, "--json"), &info)
+		if info["media_length"] != float64(5) {
+			t.Fatalf("info %v", info)
+		}
+		var rm struct{ Local []string }
+		mustJSON(t, mustRun(t, env, "", "media", "list", "--room", cr.RoomID, "--json"), &rm)
+		if !slices.Contains(rm.Local, up.ContentURI) {
+			t.Fatalf("room media %v", rm)
+		}
+		var mine []map[string]any
+		mustJSON(t, mustRun(t, env, "", "media", "list", "--user", who.UserID, "--limit", "5", "--json"), &mine)
+		if len(mine) == 0 {
+			t.Fatal("no media for uploader")
+		}
+		mustRun(t, env, "", "media", "quarantine", up.ContentURI)
+		mustJSON(t, mustRun(t, env, "", "media", "info", up.ContentURI, "--json"), &info)
+		if info["quarantined_by"] == "" || info["quarantined_by"] == nil {
+			t.Fatalf("not quarantined: %v", info)
+		}
+		mustRun(t, env, "", "media", "unquarantine", up.ContentURI)
+
+		mustRun(t, env, "", "rooms", "block", cr.RoomID)
+		mustRun(t, env, "", "rooms", "unblock", cr.RoomID)
+
+		var st map[string]any
+		mustJSON(t, mustRun(t, env, "", "rooms", "delete", cr.RoomID, "--yes", "--block", "--wait", "--poll", "500ms", "--json"), &st)
+		if st["status"] != "complete" || st["room_id"] != cr.RoomID {
+			t.Fatalf("delete %v", st)
+		}
+		var hist []map[string]any
+		mustJSON(t, mustRun(t, env, "", "rooms", "delete-status", "--room", cr.RoomID, "--json"), &hist)
+		if len(hist) == 0 {
+			t.Fatal("no delete history")
+		}
+	})
+
+	t.Run("background updates", func(t *testing.T) {
+		var st map[string]any
+		mustJSON(t, mustRun(t, env, "", "bg", "status", "--json"), &st)
+		if _, ok := st["enabled"]; !ok {
+			t.Fatalf("status %v", st)
+		}
+		var en map[string]any
+		mustJSON(t, mustRun(t, env, "", "bg", "disable", "--json"), &en)
+		if en["enabled"] != false {
+			t.Fatalf("disable %v", en)
+		}
+		mustJSON(t, mustRun(t, env, "", "bg", "enable", "--json"), &en)
+		if en["enabled"] != true {
+			t.Fatalf("enable %v", en)
+		}
+	})
+}

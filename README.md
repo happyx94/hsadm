@@ -1,0 +1,110 @@
+# hsadm
+
+[![CI](https://github.com/happyx94/hsadm/actions/workflows/ci.yml/badge.svg)](https://github.com/happyx94/hsadm/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/happyx94/hsadm.svg)](https://pkg.go.dev/github.com/happyx94/hsadm)
+
+A command line tool for the [Synapse](https://github.com/element-hq/synapse) admin API. One static binary, no
+runtime to install, tables for people and `--json` for scripts.
+
+hsadm by Lu Labs, maintained by [@happyx94](https://github.com/happyx94). Built on
+[synapse-admin-go](https://github.com/happyx94/synapse-admin-go). Not affiliated with or endorsed by Element or the
+Matrix.org Foundation.
+
+If you already use [synadm](https://github.com/JOJ0/synadm) and like it, keep using it; it covers more of the API.
+hsadm is for places where a Python install is a pain (minimal containers, CI jobs, a box you SSH into once a month)
+and for scripts that want stable JSON and exit codes.
+
+## Install
+
+Download a binary for Linux, macOS or Windows (amd64 and arm64) from
+[Releases](https://github.com/happyx94/hsadm/releases), or build it:
+
+```sh
+go install github.com/happyx94/hsadm@latest
+```
+
+## Setup
+
+```sh
+export SYNAPSE_URL=https://matrix.example.org
+export SYNAPSE_TOKEN_FILE=~/.config/hsadm/token   # file holding an admin access token
+```
+
+`SYNAPSE_TOKEN` works too. There is deliberately no flag that takes the token itself, so it doesn't end up in shell
+history or `ps` output. Passwords are read from stdin for the same reason.
+
+The token must belong to a server admin. You can copy one from Element (Settings > Help & About > Access token) or
+log in as an admin user with the client API.
+
+## Examples
+
+```sh
+hsadm users list --admins=true
+hsadm users show @alice:example.org
+pwgen -s 24 1 > bot.pw && hsadm users create @bot:example.org --password-stdin --user-type bot < bot.pw
+hsadm users reset-password @alice:example.org < newpass.txt
+hsadm users deactivate @spammer:example.org --erase --yes
+
+hsadm rooms list --order-by joined_members --dir b --limit 20
+hsadm rooms delete '!abc:example.org' --block --yes --wait
+hsadm rooms delete-status --room '!abc:example.org'
+
+hsadm tokens create --uses 5 --expires 7d
+hsadm tokens update abcd1234 --uses unlimited --expires never
+
+hsadm media info mxc://example.org/AbCdEf
+hsadm media quarantine mxc://example.org/AbCdEf mxc://example.org/GhIjKl
+hsadm media list --user @alice:example.org --limit 50
+hsadm media delete-before --before 180d --size-gt 10485760 --yes
+
+hsadm bg status
+```
+
+Scripting with JSON:
+
+```sh
+# Deactivate every user that never logged in and is older than a year.
+hsadm users list --order-by creation_ts --json |
+  jq -r --argjson cutoff "$(( ($(date +%s) - 31536000) * 1000 ))" \
+    '.[] | select(.last_seen_ts == 0 and .creation_ts < $cutoff and .admin == false) | .name' |
+  while read -r u; do hsadm users deactivate "$u" --yes; done
+```
+
+Run `hsadm`, `hsadm <group>` or `hsadm <group> <command> -h` for the full list of commands and flags. Flags can go
+before or after arguments. Tri-state filters such as `--admins` take `=true` or `=false`.
+
+## Commands
+
+| Group | Commands |
+| --- | --- |
+| `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `devices` `rooms` `media` |
+| `rooms` | `list` `show` `members` `delete` `delete-status` `block` `unblock` |
+| `tokens` | `list` `show` `create` `update` `delete` |
+| `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
+| `background-updates` (`bg`) | `status` `enable` `disable` `start` |
+| `server` | `version` `notice` |
+
+Commands that can't be undone (deactivate, room delete, token delete, media delete and purge) refuse to run without
+`--yes`.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1 | error (network, permission, server error) |
+| 2 | bad usage |
+| 3 | the user, room, token or media wasn't found |
+
+## Tests
+
+Unit tests run against a fake server. The integration suite runs every command group against a real Synapse
+(1.167, SQLite and Postgres) in CI:
+
+```sh
+SYNAPSE_URL=http://127.0.0.1:8008 SYNAPSE_TOKEN=... go test -tags integration ./...
+```
+
+## License
+
+Apache 2.0
