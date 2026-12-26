@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"sort"
 
 	synapseadmin "github.com/happyx94/synapse-admin-go"
 )
@@ -11,7 +12,7 @@ import (
 func usersGroup() *group {
 	return &group{
 		name:  "users",
-		short: "list, show, create, deactivate users; reset passwords",
+		short: "list, show, create, lock, deactivate users; sessions, passwords",
 		commands: []*command{
 			{
 				name:  "list",
@@ -62,6 +63,9 @@ func usersGroup() *group {
 				run: usersResetPassword,
 			},
 			{name: "set-admin", args: "<user> <true|false>", short: "Grant or revoke server admin.", run: usersSetAdmin},
+			{name: "lock", args: "<user> <true|false>", short: "Lock or unlock a local user. While locked, every API call fails with M_USER_LOCKED; sessions are kept.", run: usersLock},
+			{name: "shadow-ban", args: "<user> <true|false>", short: "Shadow-ban or un-shadow-ban a local user.", run: usersShadowBan},
+			{name: "whois", args: "<user>", short: "Show a user's recent IPs and user agents.", run: usersWhois},
 			{name: "devices", args: "<user>", short: "List a user's devices.", run: usersDevices},
 			{name: "rooms", args: "<user>", short: "List rooms the user has joined.", run: usersRooms},
 			{
@@ -269,17 +273,107 @@ func usersResetPassword(ctx context.Context, a *app, fs *flag.FlagSet, args []st
 	return a.done(map[string]any{"user_id": args[0], "password_reset": true, "logged_out": logout}, "password reset for %s", args[0])
 }
 
+// boolArg parses the true|false second argument.
+func boolArg(s string) (bool, error) {
+	switch s {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, usagef("second argument must be true or false")
+}
+
+func usersLock(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 2, "<user> <true|false>"); err != nil {
+		return err
+	}
+	lock, err := boolArg(args[1])
+	if err != nil {
+		return err
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	// PUT /v2/users creates missing users, so check first.
+	if _, err := c.Users.Get(ctx, args[0]); err != nil {
+		return err
+	}
+	_, created, err := c.Users.Put(ctx, args[0], synapseadmin.UserUpdate{Locked: &lock})
+	if err != nil {
+		return err
+	}
+	if created {
+		return fmt.Errorf("%s did not exist anymore, so Synapse created it (no password, locked: %s); deactivate it with \"hsadm users deactivate %s --yes\" if that is unwanted", args[0], yesNo(lock), args[0])
+	}
+	return a.done(map[string]any{"user_id": args[0], "locked": lock}, "%s locked: %s", args[0], yesNo(lock))
+}
+
+func usersShadowBan(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 2, "<user> <true|false>"); err != nil {
+		return err
+	}
+	ban, err := boolArg(args[1])
+	if err != nil {
+		return err
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	if err := c.Users.SetShadowBan(ctx, args[0], ban); err != nil {
+		return err
+	}
+	return a.done(map[string]any{"user_id": args[0], "shadow_banned": ban}, "%s shadow banned: %s", args[0], yesNo(ban))
+}
+
+func usersWhois(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<user>"); err != nil {
+		return err
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	w, err := c.Users.Whois(ctx, args[0])
+	if err != nil {
+		return err
+	}
+	if w.Devices == nil {
+		w.Devices = map[string]synapseadmin.WhoisDevice{}
+	}
+	if a.json {
+		return printJSON(a.env.Stdout, w)
+	}
+	// Synapse groups everything under one empty device key, so list
+	// connections flat, newest first.
+	var conns []synapseadmin.Connection
+	for _, d := range w.Devices {
+		for _, s := range d.Sessions {
+			conns = append(conns, s.Connections...)
+		}
+	}
+	sort.SliceStable(conns, func(i, j int) bool {
+		if conns[i].LastSeen != conns[j].LastSeen {
+			return conns[i].LastSeen > conns[j].LastSeen
+		}
+		return conns[i].IP < conns[j].IP
+	})
+	t := newTable(a.env.Stdout, "IP", "LAST SEEN", "USER AGENT")
+	for _, c := range conns {
+		t.row(c.IP, msTime(c.LastSeen), c.UserAgent)
+	}
+	return t.flush()
+}
+
 func usersSetAdmin(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
 	if err := wantArgs(args, 2, "<user> <true|false>"); err != nil {
 		return err
 	}
-	var admin bool
-	switch args[1] {
-	case "true":
-		admin = true
-	case "false":
-	default:
-		return usagef("second argument must be true or false")
+	admin, err := boolArg(args[1])
+	if err != nil {
+		return err
 	}
 	c, err := a.api()
 	if err != nil {

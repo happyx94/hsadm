@@ -583,3 +583,178 @@ func TestParseWhen(t *testing.T) {
 		}
 	}
 }
+
+func TestGlobalFlagsAfterGroup(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_synapse/admin/v2/users/@a:example.org", 200, `{"name":"@a:example.org","displayname":"A"}`)
+	r := f.run(t, "", "users", "--json", "show", "@a:example.org")
+	if r.code != 0 || !strings.Contains(r.stdout, `"displayname": "A"`) {
+		t.Fatalf("%+v", r)
+	}
+	// --url between group and command wins over SYNAPSE_URL.
+	r = runWith(t, map[string]string{"SYNAPSE_URL": "http://192.0.2.1:1", "SYNAPSE_TOKEN": testToken}, "",
+		"users", "--url", f.srv.URL, "--timeout=5s", "show", "@a:example.org")
+	if r.code != 0 || !strings.Contains(r.stdout, "display name:") {
+		t.Fatalf("--url after group: %+v", r)
+	}
+	for _, c := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"users", "--json"}, exitUsage},
+		{[]string{"users", "-h"}, exitOK},
+		{[]string{"users", "--json", "help"}, exitOK},
+		{[]string{"users", "--bogus", "show"}, exitUsage},
+		{[]string{"users", "--url"}, exitUsage},
+	} {
+		r := runWith(t, nil, "", c.args...)
+		if r.code != c.code {
+			t.Errorf("%v: code %d, want %d (stderr %q)", c.args, r.code, c.code, r.stderr)
+		}
+	}
+}
+
+func TestBgResign(t *testing.T) {
+	f := newFake(t)
+	f.on("POST /_synapse/admin/v1/background_updates/start_job", 200, `{}`)
+	key := "ed25519:old XGX0JRS2Af3be3knz2fBiRbApjm2Dh61gXDJA8kcJNI"
+
+	r := f.run(t, "", "bg", "resign")
+	if r.code != exitUsage || !strings.Contains(r.stderr, "--yes") || len(f.requests()) != 0 {
+		t.Fatalf("no --yes: %+v", r)
+	}
+	for _, bad := range []string{"old", "ed25519: abc", "ed25519:k", "ed25519:k not*base64", "curve:k abcd",
+		"ed25519:k YWJj", "ed25519:bad-id XGX0JRS2Af3be3knz2fBiRbApjm2Dh61gXDJA8kcJNI", "ed25519: XGX0JRS2Af3be3knz2fBiRbApjm2Dh61gXDJA8kcJNI"} {
+		r = f.run(t, "", "bg", "resign", "--old-key", bad, "--yes")
+		if r.code != exitUsage || !strings.Contains(r.stderr, "--old-key") {
+			t.Fatalf("bad key %q: %+v", bad, r)
+		}
+	}
+	for _, b := range []string{"nonsense", "1969-12-31", "1970-01-01T00:00:00Z", "1700000000"} {
+		r = f.run(t, "", "bg", "resign", "--before", b, "--yes")
+		if r.code != exitUsage {
+			t.Fatalf("bad before %q: %+v", b, r)
+		}
+	}
+	r = f.run(t, "", "bg", "start", "event_resign")
+	if r.code != exitUsage || !strings.Contains(r.stderr, "bg resign") {
+		t.Fatalf("start event_resign: %+v", r)
+	}
+	if len(f.requests()) != 0 {
+		t.Fatalf("sent requests on usage errors: %+v", f.requests())
+	}
+
+	r = f.run(t, "", "bg", "resign", "--yes")
+	if r.code != 0 || !strings.Contains(r.stdout, "started event_resign") {
+		t.Fatalf("%+v", r)
+	}
+	var body map[string]any
+	json.Unmarshal([]byte(f.requests()[0].body), &body)
+	if len(body) != 1 || body["job_name"] != "event_resign" {
+		t.Fatalf("body %v", body)
+	}
+
+	r = f.run(t, "", "bg", "resign", "--old-key", key, "--before", "2026-01-02", "--yes", "--json")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	body = nil
+	json.Unmarshal([]byte(f.requests()[1].body), &body)
+	want := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC).UnixMilli()
+	if body["old_key"] != key || body["before_ts"] != float64(want) {
+		t.Fatalf("body %v", body)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil || out["started"] != true || out["before_ts"] != float64(want) {
+		t.Fatalf("json out %q", r.stdout)
+	}
+	// Padded base64 is fine too, and odd spacing is normalized.
+	r = f.run(t, "", "bg", "resign", "--old-key", " ed25519:old\t\tXGX0JRS2Af3be3knz2fBiRbApjm2Dh61gXDJA8kcJNI= ", "--yes")
+	if r.code != 0 {
+		t.Fatalf("padded: %+v", r)
+	}
+	body = nil
+	reqs := f.requests()
+	json.Unmarshal([]byte(reqs[len(reqs)-1].body), &body)
+	if body["old_key"] != key+"=" {
+		t.Fatalf("normalized key %v", body["old_key"])
+	}
+	f.on("POST /_synapse/admin/v1/background_updates/start_job", 400, `{"errcode":"M_UNKNOWN","error":"Job event_resign is already in queue of background updates."}`)
+	r = f.run(t, "", "bg", "resign", "--yes")
+	if r.code != exitError || !strings.Contains(r.stderr, "already queued") {
+		t.Fatalf("queued: %+v", r)
+	}
+}
+
+func TestUsersLock(t *testing.T) {
+	f := newFake(t)
+	r := f.run(t, "", "users", "lock", "@gone:example.org", "true")
+	if r.code != exitNotFound {
+		t.Fatalf("missing user: %+v", r)
+	}
+	for _, q := range f.requests() {
+		if q.method == "PUT" {
+			t.Fatalf("PUT sent for missing user")
+		}
+	}
+	f.on("GET /_synapse/admin/v2/users/@a:example.org", 200, `{"name":"@a:example.org"}`)
+	f.on("PUT /_synapse/admin/v2/users/@a:example.org", 200, `{"name":"@a:example.org","locked":true}`)
+	r = f.run(t, "", "users", "lock", "@a:example.org", "true")
+	reqs := f.requests()
+	if r.code != 0 || !strings.Contains(r.stdout, "locked: yes") || reqs[len(reqs)-1].body != `{"locked":true}` {
+		t.Fatalf("%+v %+v", r, reqs[len(reqs)-1])
+	}
+	r = f.run(t, "", "users", "lock", "@a:example.org", "false", "--json")
+	reqs = f.requests()
+	if r.code != 0 || !strings.Contains(r.stdout, `"locked": false`) || reqs[len(reqs)-1].body != `{"locked":false}` {
+		t.Fatalf("%+v", r)
+	}
+	if r = f.run(t, "", "users", "lock", "@a:example.org", "yes"); r.code != exitUsage {
+		t.Fatalf("bad bool: %+v", r)
+	}
+	f.on("PUT /_synapse/admin/v2/users/@a:example.org", 201, `{"name":"@a:example.org","locked":true}`)
+	if r = f.run(t, "", "users", "lock", "@a:example.org", "true"); r.code != exitError || !strings.Contains(r.stderr, "deactivate") {
+		t.Fatalf("created: %+v", r)
+	}
+}
+
+func TestUsersShadowBan(t *testing.T) {
+	f := newFake(t)
+	f.on("POST /_synapse/admin/v1/users/@a:example.org/shadow_ban", 200, `{}`)
+	f.on("DELETE /_synapse/admin/v1/users/@a:example.org/shadow_ban", 200, `{}`)
+	r := f.run(t, "", "users", "shadow-ban", "@a:example.org", "true")
+	if r.code != 0 || !strings.Contains(r.stdout, "shadow banned: yes") || f.requests()[0].method != "POST" {
+		t.Fatalf("%+v", r)
+	}
+	r = f.run(t, "", "users", "shadow-ban", "@a:example.org", "false", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"shadow_banned": false`) || f.requests()[1].method != "DELETE" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestUsersWhois(t *testing.T) {
+	f := newFake(t)
+	// Synapse puts every connection under one empty device key.
+	f.on("GET /_synapse/admin/v1/whois/@a:example.org", 200, `{"user_id":"@a:example.org","devices":{
+		"":{"sessions":[{"connections":[
+			{"ip":"203.0.113.1","last_seen":1000,"user_agent":"old\u001b[31m"},
+			{"ip":"203.0.113.2","last_seen":2000,"user_agent":"new"}]}]}}}`)
+	r := f.run(t, "", "users", "whois", "@a:example.org")
+	if r.code != 0 || strings.Contains(r.stdout, "\x1b") {
+		t.Fatalf("%+v", r)
+	}
+	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(lines) != 3 || !strings.HasPrefix(lines[1], "203.0.113.2") || !strings.HasPrefix(lines[2], "203.0.113.1") {
+		t.Fatalf("order: %q", r.stdout)
+	}
+	f.on("GET /_synapse/admin/v1/whois/@b:example.org", 200, `{"user_id":"@b:example.org","devices":{"":{"sessions":[{"connections":[]}]}}}`)
+	r = f.run(t, "", "users", "whois", "@b:example.org")
+	if r.code != 0 || !strings.HasPrefix(r.stdout, "IP") || strings.Count(strings.TrimSpace(r.stdout), "\n") != 0 {
+		t.Fatalf("%+v", r)
+	}
+	f.on("GET /_synapse/admin/v1/whois/@c:example.org", 200, `{"user_id":"@c:example.org"}`)
+	r = f.run(t, "", "users", "whois", "@c:example.org", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"devices": {}`) {
+		t.Fatalf("%+v", r)
+	}
+}

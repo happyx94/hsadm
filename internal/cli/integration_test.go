@@ -144,6 +144,72 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("devices %v", devs)
 		}
 
+		// Global flags also work between the group and the command.
+		var w map[string]any
+		mustJSON(t, mustRun(t, env, "", "users", "--json", "whois", uid), &w)
+		if w["user_id"] != uid {
+			t.Fatalf("whois %v", w)
+		}
+		mustRun(t, env, "", "users", "whois", uid)
+
+		mustRun(t, env, "", "users", "shadow-ban", uid, "true")
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["shadow_banned"] != true {
+			t.Fatalf("not shadow banned: %v", u)
+		}
+		mustRun(t, env, "", "users", "shadow-ban", uid, "false")
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["shadow_banned"] != false {
+			t.Fatalf("still shadow banned: %v", u)
+		}
+
+		// Locking keeps sessions but makes every call fail with M_USER_LOCKED.
+		var sess map[string]any
+		lr, err := http.Post(strings.TrimRight(env["SYNAPSE_URL"], "/")+"/_matrix/client/v3/login", "application/json", bytes.NewReader(login))
+		if err != nil {
+			t.Fatal(err)
+		}
+		json.NewDecoder(lr.Body).Decode(&sess)
+		lr.Body.Close()
+		if lr.StatusCode != 200 {
+			t.Fatalf("second login: %d", lr.StatusCode)
+		}
+		userTok, _ := sess["access_token"].(string)
+		whoami := func() (int, string) {
+			req, _ := http.NewRequest("GET", strings.TrimRight(env["SYNAPSE_URL"], "/")+"/_matrix/client/v3/account/whoami", nil)
+			req.Header.Set("Authorization", "Bearer "+userTok)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var e map[string]any
+			json.NewDecoder(resp.Body).Decode(&e)
+			code, _ := e["errcode"].(string)
+			return resp.StatusCode, code
+		}
+		if st, _ := whoami(); st != 200 {
+			t.Fatalf("whoami before lock: %d", st)
+		}
+		mustRun(t, env, "", "users", "lock", uid, "true")
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["locked"] != true {
+			t.Fatalf("not locked: %v", u)
+		}
+		if st, code := whoami(); st != 401 || code != "M_USER_LOCKED" {
+			t.Fatalf("whoami while locked: %d %s", st, code)
+		}
+		mustRun(t, env, "", "users", "lock", uid, "false")
+		if st, _ := whoami(); st != 200 {
+			t.Fatalf("whoami after unlock: %d", st)
+		}
+		if r := itRun(t, env, "", "users", "lock", fmt.Sprintf("@missing%d:%s", stamp, server), "true"); r.code != exitNotFound {
+			t.Fatalf("lock missing user: %+v", r)
+		}
+		if r := itRun(t, env, "", "users", "show", fmt.Sprintf("@missing%d:%s", stamp, server)); r.code != exitNotFound {
+			t.Fatalf("lock created a user: %+v", r)
+		}
+
 		mustRun(t, env, "", "users", "deactivate", uid, "--yes")
 		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
 		if u["deactivated"] != true {
@@ -262,6 +328,12 @@ func TestIntegration(t *testing.T) {
 		mustJSON(t, mustRun(t, env, "", "bg", "enable", "--json"), &en)
 		if en["enabled"] != true {
 			t.Fatalf("enable %v", en)
+		}
+		// Nothing was received before 2000, so this job has no work to do.
+		var rs map[string]any
+		mustJSON(t, mustRun(t, env, "", "bg", "resign", "--before", "2000-01-01", "--yes", "--json"), &rs)
+		if rs["started"] != true || rs["job_name"] != "event_resign" {
+			t.Fatalf("resign %v", rs)
 		}
 	})
 }

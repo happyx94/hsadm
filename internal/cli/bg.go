@@ -2,9 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"flag"
 	"fmt"
+	"regexp"
 	"sort"
+	"strings"
+	"time"
 
 	synapseadmin "github.com/happyx94/synapse-admin-go"
 )
@@ -19,6 +23,16 @@ func bgGroup() *group {
 			{name: "enable", short: "Let background updates run.", run: bgSet(true)},
 			{name: "disable", short: "Pause background updates until enabled or restart.", run: bgSet(false)},
 			{name: "start", args: "<job-name>", short: "Start a job: populate_stats_process_rooms or regenerate_directory.", run: bgStart},
+			{
+				name:  "resign",
+				short: "Re-sign locally sent events with the current signing key (Synapse 1.152+). Needs --yes.",
+				flags: func(fs *flag.FlagSet) {
+					fs.String("old-key", "", `only events signed by this key, "ed25519:<key_id> <base64 public key>"`)
+					fs.String("before", "", "only events received before this time: RFC 3339, YYYY-MM-DD, Unix ms, or an age like 30d (older than 30 days)")
+					fs.Bool("yes", false, "confirm")
+				},
+				run: bgResign,
+			},
 		},
 	}
 }
@@ -84,11 +98,91 @@ func bgStart(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error
 	if err != nil {
 		return err
 	}
+	if args[0] == synapseadmin.JobEventResign {
+		return usagef(`use "hsadm bg resign" for event_resign (it needs --yes)`)
+	}
 	if err := c.BackgroundUpdates.StartJob(ctx, args[0]); err != nil {
 		return err
 	}
 	return a.done(map[string]any{"job_name": args[0], "started": true}, "started %s", args[0])
 }
+
+func bgResign(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 0, "no arguments"); err != nil {
+		return err
+	}
+	var opts synapseadmin.EventResignOptions
+	if k := strings.TrimSpace(str(fs, "old-key")); k != "" {
+		norm, err := checkSigningKey(k)
+		if err != nil {
+			return usagef("--old-key: %v", err)
+		}
+		opts.OldKey = norm
+	}
+	scope := "every locally sent event"
+	if b := str(fs, "before"); b != "" {
+		t, err := parseAgo(b, time.Now())
+		if err != nil {
+			return usagef("--before: %v", err)
+		}
+		if t.UnixMilli() < 1e11 {
+			// Also catches Unix seconds passed as milliseconds.
+			return usagef("--before %q is before 1973; pass Unix milliseconds, not seconds", b)
+		}
+		opts.BeforeTS = t.UnixMilli()
+		scope += " received before " + t.UTC().Format(time.RFC3339)
+	}
+	if opts.OldKey != "" {
+		scope += " signed by " + strings.Fields(opts.OldKey)[0]
+	}
+	if !boolFlag(fs, "yes") {
+		return usagef("this re-signs %s and can't be undone; pass --yes", scope)
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	if err := c.BackgroundUpdates.StartEventResign(ctx, opts); err != nil {
+		if strings.Contains(err.Error(), "already in queue") {
+			return fmt.Errorf("an event_resign job is already queued or running; see \"hsadm bg status\" (%w)", err)
+		}
+		return err
+	}
+	out := map[string]any{"job_name": synapseadmin.JobEventResign, "started": true}
+	if opts.OldKey != "" {
+		out["old_key"] = opts.OldKey
+	}
+	if opts.BeforeTS > 0 {
+		out["before_ts"] = opts.BeforeTS
+	}
+	return a.done(out, "started %s for %s; watch it with \"hsadm bg status\"", synapseadmin.JobEventResign, scope)
+}
+
+// checkSigningKey checks the "ed25519:<key_id> <base64 public key>" form
+// Synapse expects for old_key and returns it with single spacing. Synapse
+// only decodes the key inside the background job, where a bad one fails the
+// job over and over, so check it fully here.
+func checkSigningKey(k string) (string, error) {
+	bad := fmt.Errorf(`want "ed25519:<key_id> <base64 public key>", got %q`, k)
+	parts := strings.Fields(k)
+	if len(parts) != 2 {
+		return "", bad
+	}
+	id, ok := strings.CutPrefix(parts[0], "ed25519:")
+	if !ok || !keyIDRe.MatchString(id) {
+		return "", bad
+	}
+	raw, err := decodeUnpaddedBase64(parts[1])
+	if err != nil {
+		return "", fmt.Errorf("public key is not base64: %v", err)
+	}
+	if len(raw) != 32 {
+		return "", fmt.Errorf("public key is %d bytes, an ed25519 key is 32", len(raw))
+	}
+	return parts[0] + " " + parts[1], nil
+}
+
+var keyIDRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 func serverGroup() *group {
 	return &group{
@@ -134,4 +228,10 @@ func serverNotice(ctx context.Context, a *app, fs *flag.FlagSet, args []string) 
 		return err
 	}
 	return a.done(map[string]any{"user_id": args[0], "event_id": id}, "%s", id)
+}
+
+// decodeUnpaddedBase64 accepts standard base64 with or without padding, as
+// Matrix keys are usually written without it.
+func decodeUnpaddedBase64(s string) ([]byte, error) {
+	return base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
 }

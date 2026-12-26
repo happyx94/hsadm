@@ -44,6 +44,8 @@ hsadm users show @alice:example.org
 pwgen -s 24 1 > bot.pw && hsadm users create @bot:example.org --password-stdin --user-type bot < bot.pw
 hsadm users reset-password @alice:example.org < newpass.txt
 hsadm users deactivate @spammer:example.org --erase --yes
+hsadm users lock @alice:example.org true
+hsadm users whois @alice:example.org
 
 hsadm rooms list --order-by joined_members --dir b --limit 20
 hsadm rooms delete '!abc:example.org' --block --yes --wait
@@ -58,6 +60,8 @@ hsadm media list --user @alice:example.org --limit 50
 hsadm media delete-before --before 180d --size-gt 10485760 --yes
 
 hsadm bg status
+# After rotating the signing key; put your old key ID and public key here.
+hsadm bg resign --old-key 'ed25519:a_old <old public key, base64>' --yes
 ```
 
 Scripting with JSON:
@@ -71,7 +75,8 @@ hsadm users list --order-by creation_ts --json |
   while read -r u; do hsadm users deactivate "$u" --yes; done
 ```
 
-Run `hsadm`, `hsadm <group>` or `hsadm <group> <command> -h` for the full list of commands and flags. Flags can go
+Run `hsadm`, `hsadm <group>` or `hsadm <group> <command> -h` for the full list of commands and flags. Global flags
+(`--url`, `--token-file`, `--json`, `--timeout`) can go before the group, after it or after the command. Flags can go
 before or after arguments; put `--` before an argument that starts with `-`. Tri-state filters such as `--admins`
 take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases.
 
@@ -79,15 +84,17 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases.
 
 | Group | Commands |
 | --- | --- |
-| `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `devices` `rooms` `media` |
+| `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `lock` `shadow-ban` `whois` `devices` `rooms` `media` |
 | `rooms` | `list` `show` `members` `delete` `delete-status` `block` `unblock` |
 | `tokens` | `list` `show` `create` `update` `delete` |
 | `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
-| `background-updates` (`bg`) | `status` `enable` `disable` `start` |
+| `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
 | `server` | `version` `notice` |
 
-Commands that can't be undone (deactivate, room delete, token delete, media delete and purge) refuse to run without
-`--yes`.
+Commands that can't be undone (deactivate, room delete, token delete, media delete and purge, event re-signing) refuse to run without
+`--yes`. A queued `bg resign` job can't be cancelled through the admin API.
+
+`users lock` keeps the account and its sessions, but every API call fails with `M_USER_LOCKED` until it's unlocked.
 
 ## Exit codes
 

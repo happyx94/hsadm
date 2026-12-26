@@ -107,6 +107,7 @@ jobs:
           ./hsadm users list --json | jq -e 'map(select(.name == "@admin:example.test")) | length == 1'
           printf '%s' "$SYNAPSE_TOKEN" > tok && chmod 600 tok
           env -u SYNAPSE_TOKEN ./hsadm --token-file tok bg status
+          env -u SYNAPSE_TOKEN ./hsadm bg --token-file tok status
           set +e
           ./hsadm users show @nobody:example.test; code=$?
           set -e

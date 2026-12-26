@@ -85,7 +85,7 @@ Usage:
 
 Groups:
 %s
-Global flags (also accepted after the command):
+Global flags (also accepted after the group or the command):
   --url URL          homeserver base URL (env SYNAPSE_URL)
   --token-file PATH  file holding an admin access token (env SYNAPSE_TOKEN_FILE)
   --json             print JSON instead of tables
@@ -146,6 +146,21 @@ func Run(ctx context.Context, args []string, env Env) int {
 		a.printTop(env.Stderr)
 		return exitUsage
 	}
+	// Global flags may also sit between the group and the command
+	// ("hsadm users --json list").
+	mid := flag.NewFlagSet("hsadm "+g.name, flag.ContinueOnError)
+	mid.SetOutput(io.Discard)
+	a.globalFlags(mid)
+	if err := mid.Parse(rest[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printGroup(env.Stdout, g)
+			return exitOK
+		}
+		fmt.Fprintf(env.Stderr, "hsadm: %v\n\n", err)
+		printGroup(env.Stderr, g)
+		return exitUsage
+	}
+	rest = append([]string{rest[0]}, mid.Args()...)
 	if len(rest) < 2 {
 		printGroup(env.Stderr, g)
 		return exitUsage
@@ -225,7 +240,7 @@ func (a *app) printTop(w io.Writer) {
 }
 
 func printGroup(w io.Writer, g *group) {
-	fmt.Fprintf(w, "Usage: hsadm %s <command> [flags] [args]\n\nCommands:\n", g.name)
+	fmt.Fprintf(w, "Usage: hsadm %s [global flags] <command> [flags] [args]\n\nCommands:\n", g.name)
 	for _, c := range g.commands {
 		fmt.Fprintf(w, "  %-22s %s\n", c.name, c.short)
 	}
