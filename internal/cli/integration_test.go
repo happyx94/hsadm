@@ -146,7 +146,7 @@ func TestIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode/100 != 2 {
+		if resp.StatusCode != 200 {
 			t.Fatalf("login with new password: %d", resp.StatusCode)
 		}
 		var devs []map[string]any
