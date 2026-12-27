@@ -92,7 +92,7 @@ func roomsGroup() *group {
 				short: "Join the token's user to a room, accepting an invite if there is one. With --user, force-join that local user instead; for a non-public room the token's user must be in it and allowed to invite.",
 				flags: func(fs *flag.FlagSet) {
 					fs.String("user", "", "local user to force-join")
-					fs.String("via", "", "comma-separated servers to join through (token's user only)")
+					fs.String("via", "", "comma-separated servers to join a room ID through, when this server isn't in it (ignored for aliases)")
 				},
 				run: roomsJoin,
 			},
@@ -671,16 +671,13 @@ func roomsJoin(ctx context.Context, a *app, fs *flag.FlagSet, args []string) err
 		return err
 	}
 	user, via := str(fs, "user"), splitList(str(fs, "via"))
-	if user != "" && len(via) > 0 {
-		return usagef("--via only works without --user")
-	}
 	c, err := a.api()
 	if err != nil {
 		return err
 	}
 	var joined string
 	if user != "" {
-		joined, err = c.Rooms.JoinUser(ctx, args[0], user)
+		joined, err = c.Rooms.JoinUser(ctx, args[0], user, via...)
 	} else {
 		joined, err = c.Rooms.JoinSelf(ctx, args[0], via...)
 	}

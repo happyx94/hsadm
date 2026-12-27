@@ -145,8 +145,11 @@ func TestRoomsJoinAndMakeAdmin(t *testing.T) {
 	if body := f.requests()[1].body; !strings.Contains(body, `"user_id":"@bob:x"`) {
 		t.Errorf("join body = %s", body)
 	}
-	if r := f.run(t, "", "rooms", "join", "!r:x", "--user", "@bob:x", "--via", "x"); r.code != exitUsage {
+	if r := f.run(t, "", "rooms", "join", "!r:x", "--user", "@bob:x", "--via", "x,y"); r.code != 0 {
 		t.Errorf("--via with --user: %+v", r)
+	}
+	if q := f.requests()[2].query; q != "server_name=x&server_name=y" {
+		t.Errorf("server_name query = %q", q)
 	}
 	if r := f.run(t, "", "rooms", "join", "lobby"); r.code != exitUsage {
 		t.Errorf("bare name: %+v", r)

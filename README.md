@@ -119,7 +119,7 @@ mostly talks to itself it frees little without it. Room state and the latest mes
 `users`, `user-show` and `user-delete` for reported users (Synapse 1.152+). Deleting a report leaves the event and
 the user alone. `rooms make-admin` raises a local user to the level of the room's most powerful local member and invites
 it to private rooms; `rooms join` then accepts that invite for the token's user, or force-joins another local user with
-`--user`.
+`--user`. `--via` names servers to join a room ID through when this server isn't in it yet; Synapse ignores it for aliases.
 
 `users lock` keeps the account and its sessions, but every API call fails with `M_USER_LOCKED` until it's unlocked.
 

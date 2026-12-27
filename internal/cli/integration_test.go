@@ -500,6 +500,8 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("join self: %+v", j)
 		}
 		mustRun(t, env, "", "rooms", "join", cr.RoomID, "--user", mate)
+		// Synapse ignores --via for rooms it's already in; this checks it's accepted.
+		mustRun(t, env, "", "rooms", "join", cr.RoomID, "--user", mate, "--via", server)
 		var members []string
 		mustJSON(t, mustRun(t, env, "", "rooms", "members", cr.RoomID, "--json"), &members)
 		if !slices.Contains(members, who.UserID) || !slices.Contains(members, mate) {
