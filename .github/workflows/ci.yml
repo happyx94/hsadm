@@ -119,7 +119,8 @@ jobs:
 
   federation:
     # Two Synapse servers that federate over self-signed TLS on a Docker
-    # network, to check rooms join --via against a room hs1 isn't in.
+    # network, to check rooms join --via against a room hs1 isn't in and the
+    # federation destination commands.
     runs-on: ubuntu-latest
     env:
       SYNAPSE_IMAGE: matrixdotorg/synapse:v1.167.1

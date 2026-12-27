@@ -2,7 +2,8 @@
 
 package cli
 
-// Joins rooms across two federating Synapse servers with --via. CI starts
+// Joins rooms across two federating Synapse servers with --via and checks
+// the federation destination commands. CI starts
 // both in Docker; see the federation job in .github/workflows/ci.yml.
 // Locally, with hs1 and hs2 federating:
 //
@@ -133,5 +134,88 @@ func TestFederation(t *testing.T) {
 			t.Fatalf("joined %q, want %q", j.RoomID, room)
 		}
 		waitMember(t, hs2, room, user)
+	})
+
+	t.Run("destinations", func(t *testing.T) {
+		// hs1 joins a room on hs2 and sends a message there. Synapse tracks a
+		// room for a destination once an event goes out in a transaction,
+		// which the join handshake alone doesn't do.
+		room := publicRoom(t, hs2, "fed destinations")
+		mustRun(t, hs1, "", "rooms", "join", room, "--via", server2)
+		waitMember(t, hs2, room, admin1)
+		client(t, hs1, "PUT", fmt.Sprintf("/_matrix/client/v3/rooms/%s/send/m.room.message/fed%d", url.PathEscape(room), stamp),
+			"application/json", []byte(`{"msgtype":"m.text","body":"hello"}`), nil)
+
+		var d map[string]any
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Second) {
+			var list []map[string]any
+			mustJSON(t, mustRun(t, hs1, "", "federation", "destinations", "list", "--search", server2, "--json"), &list)
+			// Wait for any startup failure to clear as well.
+			if len(list) == 1 && list[0]["destination"] == server2 && list[0]["retry_last_ts"] == float64(0) {
+				d = list[0]
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s not in hs1's destinations: %v", server2, list)
+			}
+		}
+		if d["retry_last_ts"] != float64(0) || d["failure_ts"] != nil {
+			t.Errorf("healthy destination: %v", d)
+		}
+		if out := mustRun(t, hs1, "", "federation", "destinations", "list"); !strings.Contains(out, server2) {
+			t.Errorf("table missing %s:\n%s", server2, out)
+		}
+		var got map[string]any
+		mustJSON(t, mustRun(t, hs1, "", "federation", "destinations", "get", server2, "--json"), &got)
+		if got["destination"] != server2 || got["retry_last_ts"] != float64(0) {
+			t.Errorf("get: %v", got)
+		}
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Second) {
+			var rooms []map[string]any
+			mustJSON(t, mustRun(t, hs1, "", "federation", "destinations", "rooms", server2, "--json"), &rooms)
+			if slices.ContainsFunc(rooms, func(m map[string]any) bool { return m["room_id"] == room }) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s not in rooms for %s: %v", room, server2, rooms)
+			}
+		}
+		// A healthy server has no backoff to clear.
+		if r := itRun(t, hs1, "", "federation", "destinations", "reset", server2); r.code != exitError || !strings.Contains(r.stderr, "no retry wait to reset") {
+			t.Errorf("reset healthy: %+v", r)
+		}
+
+		// A server name that doesn't resolve fails at once and is backed off from.
+		dead := fmt.Sprintf("fed%d.invalid", stamp)
+		client(t, hs1, "POST", "/_matrix/client/v3/keys/query", "application/json",
+			[]byte(`{"device_keys":{"@x:`+dead+`":[]}}`), nil)
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Second) {
+			var failing []map[string]any
+			mustJSON(t, mustRun(t, hs1, "", "federation", "destinations", "list", "--failing", "--json"), &failing)
+			if slices.ContainsFunc(failing, func(m map[string]any) bool { return m["destination"] == dead }) {
+				if slices.ContainsFunc(failing, func(m map[string]any) bool { return m["destination"] == server2 }) {
+					t.Errorf("%s listed as failing: %v", server2, failing)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never backed off: %v", dead, failing)
+			}
+		}
+		if out := squash(mustRun(t, hs1, "", "federation", "destinations", "get", dead)); !strings.Contains(out, "failing: yes") {
+			t.Errorf("get dead:\n%s", out)
+		}
+		if out := mustRun(t, hs1, "", "federation", "destinations", "reset", dead); !strings.Contains(out, "reset retry timing for "+dead) {
+			t.Errorf("reset: %s", out)
+		}
+		// Nothing is queued for the dead server, so the reset doesn't make it fail again.
+		got = nil
+		mustJSON(t, mustRun(t, hs1, "", "federation", "destinations", "get", dead, "--json"), &got)
+		if got["retry_last_ts"] != float64(0) || got["failure_ts"] != nil {
+			t.Errorf("after reset: %v", got)
+		}
+		if r := itRun(t, hs1, "", "federation", "destinations", "get", fmt.Sprintf("never%d.invalid", stamp)); r.code != exitNotFound {
+			t.Errorf("unknown: %+v", r)
+		}
 	})
 }

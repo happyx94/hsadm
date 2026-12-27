@@ -58,6 +58,10 @@ hsadm reports show 42
 hsadm reports list --sender @spammer:example.org --json | jq -r '.[].id'
 hsadm reports users --target @spammer:example.org
 
+hsadm federation destinations list --failing
+hsadm federation destinations get matrix.org
+hsadm federation destinations reset matrix.org
+
 hsadm tokens create --uses 5 --expires 7d
 hsadm tokens update abcd1234 --uses unlimited --expires never
 
@@ -96,6 +100,7 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases; `ro
 | `reports` | `list` `show` `delete` `users` `user-show` `user-delete` |
 | `tokens` | `list` `show` `create` `update` `delete` |
 | `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
+| `federation` | `destinations list` `destinations get` `destinations rooms` `destinations reset` |
 | `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
 | `server` | `version` `room-versions` `notice` |
 
@@ -121,6 +126,11 @@ the user alone. `rooms make-admin` raises a local user to the level of the room'
 it to private rooms; `rooms join` then accepts that invite for the token's user, or force-joins another local user with
 `--user`. `--via` names servers to join a room ID through when this server isn't in it yet; Synapse ignores it for aliases.
 
+`federation destinations` shows the servers this one has talked to. When a server stops answering, Synapse waits
+longer and longer between retries; `--failing` lists those servers, and `reset` clears the wait once the other side
+is back, so the next send goes out right away instead of waiting out the interval. Synapse marks this admin API as
+experimental.
+
 `users lock` keeps the account and its sessions, but every API call fails with `M_USER_LOCKED` until it's unlocked.
 
 ## Exit codes
@@ -130,7 +140,7 @@ it to private rooms; `rooms join` then accepts that invite for the token's user,
 | 0 | success |
 | 1 | error (network, permission, server error), or a purge or deletion waited on with `--wait` failed |
 | 2 | bad usage |
-| 3 | the user, room, event, token, media or purge wasn't found, or there was nothing to purge |
+| 3 | the user, room, event, token, media, purge or federation destination wasn't found, or there was nothing to purge |
 
 ## Tests
 

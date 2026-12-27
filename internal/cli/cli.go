@@ -75,7 +75,7 @@ type group struct {
 }
 
 func groups() []*group {
-	return []*group{usersGroup(), roomsGroup(), tokensGroup(), mediaGroup(), reportsGroup(), bgGroup(), serverGroup()}
+	return []*group{usersGroup(), roomsGroup(), tokensGroup(), mediaGroup(), reportsGroup(), federationGroup(), bgGroup(), serverGroup()}
 }
 
 const topUsage = `hsadm talks to the Synapse admin API.
@@ -169,14 +169,19 @@ func Run(ctx context.Context, args []string, env Env) int {
 		printGroup(env.Stdout, g)
 		return exitOK
 	}
-	var cmd *command
-	for _, c := range g.commands {
-		if c.name == rest[1] {
-			cmd = c
-		}
-	}
+	cmd, used := findCommand(g, rest[1:])
 	if cmd == nil {
-		fmt.Fprintf(env.Stderr, "hsadm: unknown command %q in %s\n\n", rest[1], g.name)
+		switch {
+		case used > 0 && len(rest) > 2 && (rest[2] == "help" || rest[2] == "-h" || rest[2] == "--help"):
+			printGroup(env.Stdout, g)
+			return exitOK
+		case used > 0 && len(rest) > 2:
+			fmt.Fprintf(env.Stderr, "hsadm: unknown command %q in %s\n\n", rest[1]+" "+rest[2], g.name)
+		case used > 0:
+			fmt.Fprintf(env.Stderr, "hsadm: want a command after %q in %s\n\n", rest[1], g.name)
+		default:
+			fmt.Fprintf(env.Stderr, "hsadm: unknown command %q in %s\n\n", rest[1], g.name)
+		}
 		printGroup(env.Stderr, g)
 		return exitUsage
 	}
@@ -187,7 +192,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 	if cmd.flags != nil {
 		cmd.flags(fs)
 	}
-	pos, err := parseInterspersed(fs, rest[2:])
+	pos, err := parseInterspersed(fs, rest[1+used:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printCommand(env.Stdout, g, cmd, fs)
@@ -265,6 +270,29 @@ func printCommand(w io.Writer, g *group, c *command, fs *flag.FlagSet) {
 		sort.Strings(lines)
 		fmt.Fprintf(w, "\nFlags:\n%s\n", strings.Join(lines, "\n"))
 	}
+}
+
+// findCommand matches the start of args against g's commands, which can be
+// one word ("list") or two ("destinations list"), and returns how many args
+// the name took. With no match it returns a nil command, and used is 1 when
+// args[0] starts a two word name, so the caller can say a word is missing.
+func findCommand(g *group, args []string) (cmd *command, used int) {
+	for _, c := range g.commands {
+		if c.name == args[0] {
+			return c, 1
+		}
+	}
+	for _, c := range g.commands {
+		first, second, ok := strings.Cut(c.name, " ")
+		if !ok || first != args[0] {
+			continue
+		}
+		if len(args) > 1 && args[1] == second {
+			return c, 2
+		}
+		used = 1
+	}
+	return nil, used
 }
 
 func findGroup(name string) *group {
