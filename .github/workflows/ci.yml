@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -115,3 +116,72 @@ jobs:
       - name: Synapse logs
         if: failure()
         run: docker logs synapse 2>&1 | tail -200
+
+  federation:
+    # Two Synapse servers that federate over self-signed TLS on a Docker
+    # network, to check rooms join --via against a room hs1 isn't in.
+    runs-on: ubuntu-latest
+    env:
+      SYNAPSE_IMAGE: matrixdotorg/synapse:v1.167.1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Start two federating servers
+        run: |
+          docker network create fed
+          port=8008
+          for hs in hs1 hs2; do
+            mkdir -p "fed/$hs" "fed/$hs-tls"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$hs" \
+              -addext "subjectAltName=DNS:$hs" \
+              -keyout "fed/$hs-tls/tls.key" -out "fed/$hs-tls/tls.crt" 2>/dev/null
+            chmod 644 "fed/$hs-tls/tls.key"
+            docker run --rm -v "$PWD/fed/$hs:/data" \
+              -e SYNAPSE_SERVER_NAME="$hs:8448" -e SYNAPSE_REPORT_STATS=no \
+              "$SYNAPSE_IMAGE" generate
+            docker run --rm --entrypoint python \
+              -v "$PWD/fed/$hs:/data" -v "$PWD/.github/federation:/fed:ro" \
+              "$SYNAPSE_IMAGE" /fed/patch_config.py /data/homeserver.yaml 8008 8448 /tls/tls.crt /tls/tls.key
+            docker run -d --name "$hs" --network fed --network-alias "$hs" -p "$port:8008" \
+              -v "$PWD/fed/$hs:/data" -v "$PWD/fed/$hs-tls:/tls:ro" "$SYNAPSE_IMAGE"
+            port=$((port + 1))
+          done
+          for port in 8008 8009; do
+            for i in $(seq 1 60); do
+              curl -fsS "http://127.0.0.1:$port/health" && break
+              sleep 2
+            done
+            curl -fsS "http://127.0.0.1:$port/health"
+          done
+      - name: Create admins and log in
+        run: |
+          port=8008
+          for n in 1 2; do
+            PW="$(openssl rand -hex 16)"
+            echo "::add-mask::$PW"
+            docker exec "hs$n" register_new_matrix_user -c /data/homeserver.yaml \
+              -u admin -p "$PW" -a http://127.0.0.1:8008 >/dev/null
+            tok="$(curl -fsS -X POST "http://127.0.0.1:$port/_matrix/client/v3/login" \
+              -H 'Content-Type: application/json' \
+              -d "{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":\"admin\"},\"password\":\"$PW\"}" \
+              | jq -r .access_token)"
+            test -n "$tok" && test "$tok" != null
+            echo "::add-mask::$tok"
+            echo "FED_HS${n}_TOKEN=$tok" >> "$GITHUB_ENV"
+            port=$((port + 1))
+          done
+      - name: Federation tests
+        env:
+          FED_HS1_URL: http://127.0.0.1:8008
+          FED_HS2_URL: http://127.0.0.1:8009
+        run: go test -tags integration -count=1 -v -run TestFederation ./internal/cli
+      - name: Synapse logs
+        if: failure()
+        run: |
+          for hs in hs1 hs2; do
+            echo "== $hs"
+            docker logs "$hs" 2>&1 | tail -150
+          done
