@@ -472,7 +472,8 @@ func TestIntegration(t *testing.T) {
 		// bad owns a private room the admin isn't in.
 		bad := fmt.Sprintf("@hsrep%d:%s", stamp, server)
 		mate := fmt.Sprintf("@hsmate%d:%s", stamp, server)
-		for _, u := range []string{bad, mate} {
+		mate2 := fmt.Sprintf("@hsmatetwo%d:%s", stamp, server)
+		for _, u := range []string{bad, mate, mate2} {
 			client(t, env, "PUT", "/_synapse/admin/v2/users/"+url.PathEscape(u), "application/json", []byte(`{}`), nil)
 			t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", u, "--yes") })
 		}
@@ -501,10 +502,12 @@ func TestIntegration(t *testing.T) {
 		}
 		mustRun(t, env, "", "rooms", "join", cr.RoomID, "--user", mate)
 		// Synapse ignores --via for rooms it's already in; this checks it's accepted.
-		mustRun(t, env, "", "rooms", "join", cr.RoomID, "--user", mate, "--via", server)
+		// A second join of the same user fails here (the invite step says it's
+		// already in the room), hence another user.
+		mustRun(t, env, "", "rooms", "join", cr.RoomID, "--user", mate2, "--via", server)
 		var members []string
 		mustJSON(t, mustRun(t, env, "", "rooms", "members", cr.RoomID, "--json"), &members)
-		if !slices.Contains(members, who.UserID) || !slices.Contains(members, mate) {
+		if !slices.Contains(members, who.UserID) || !slices.Contains(members, mate) || !slices.Contains(members, mate2) {
 			t.Fatalf("members after joins: %v", members)
 		}
 
