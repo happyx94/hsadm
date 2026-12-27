@@ -187,9 +187,10 @@ var keyIDRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 func serverGroup() *group {
 	return &group{
 		name:  "server",
-		short: "server version and notices",
+		short: "server version, room versions and notices",
 		commands: []*command{
 			{name: "version", short: "Show the Synapse version.", run: serverVersion},
+			{name: "room-versions", short: "List the room versions the server can create.", run: serverRoomVersions},
 			{
 				name:  "notice",
 				args:  "<user> <text>",
@@ -213,6 +214,32 @@ func serverVersion(ctx context.Context, a *app, fs *flag.FlagSet, args []string)
 		return err
 	}
 	return a.done(map[string]any{"server_version": v}, "%s", v)
+}
+
+func serverRoomVersions(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 0, "no arguments"); err != nil {
+		return err
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	rv, err := c.Server.RoomVersions(ctx)
+	if err != nil {
+		return err
+	}
+	if a.json {
+		return printJSON(a.env.Stdout, rv)
+	}
+	t := newTable(a.env.Stdout, "VERSION", "STABILITY", "DEFAULT")
+	for _, v := range rv.Sorted() {
+		def := ""
+		if v == rv.Default {
+			def = "yes"
+		}
+		t.row(clean(v), clean(rv.Available[v]), def)
+	}
+	return t.flush()
 }
 
 func serverNotice(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {

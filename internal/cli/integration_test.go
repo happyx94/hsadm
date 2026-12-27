@@ -251,6 +251,80 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("room upgrade", func(t *testing.T) {
+		var rv struct {
+			Default   string            `json:"default"`
+			Available map[string]string `json:"available"`
+		}
+		mustJSON(t, mustRun(t, env, "", "server", "room-versions", "--json"), &rv)
+		if rv.Default == "" || rv.Available["11"] != "stable" {
+			t.Fatalf("room versions %+v", rv)
+		}
+
+		// A private v10 room owned by another local user.
+		owner := fmt.Sprintf("@hsup%d:%s", stamp, server)
+		client(t, env, "PUT", "/_synapse/admin/v2/users/"+url.PathEscape(owner), "application/json", []byte(`{}`), nil)
+		t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", owner, "--yes") })
+		var login struct {
+			AccessToken string `json:"access_token"`
+		}
+		client(t, env, "POST", "/_synapse/admin/v1/users/"+url.PathEscape(owner)+"/login", "application/json", []byte(`{}`), &login)
+		ownerEnv := map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_TOKEN": login.AccessToken}
+		var cr struct {
+			RoomID string `json:"room_id"`
+		}
+		client(t, ownerEnv, "POST", "/_matrix/client/v3/createRoom", "application/json",
+			[]byte(`{"name":"CLI upgrade","preset":"private_chat","room_version":"10"}`), &cr)
+		rooms := []string{cr.RoomID}
+		t.Cleanup(func() {
+			for _, r := range rooms {
+				itRun(t, env, "", "rooms", "delete", r, "--yes")
+			}
+		})
+
+		r := itRun(t, env, "", "rooms", "upgrade", cr.RoomID, "--to", "11", "--yes")
+		if r.code != exitError || !strings.Contains(r.stderr, "--make-admin") {
+			t.Fatalf("upgrade without --make-admin: %+v", r)
+		}
+		var up struct {
+			RoomID          string `json:"room_id"`
+			OldVersion      string `json:"old_version"`
+			NewVersion      string `json:"new_version"`
+			ReplacementRoom string `json:"replacement_room"`
+		}
+		mustJSON(t, mustRun(t, env, "", "rooms", "upgrade", cr.RoomID, "--to", "11", "--make-admin", "--yes", "--json"), &up)
+		if up.RoomID != cr.RoomID || up.OldVersion != "10" || up.NewVersion != "11" || up.ReplacementRoom == "" {
+			t.Fatalf("upgrade result %+v", up)
+		}
+		rooms = append(rooms, up.ReplacementRoom)
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			var d map[string]any
+			mustJSON(t, mustRun(t, env, "", "rooms", "show", cr.RoomID, "--json"), &d)
+			if d["tombstoned"] == true && d["replacement_room"] == up.ReplacementRoom {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("old room never tombstoned: %v", d)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		r = itRun(t, env, "", "rooms", "upgrade", cr.RoomID, "--to", "12", "--yes")
+		if r.code != exitError || !strings.Contains(r.stderr, "already upgraded") {
+			t.Fatalf("second upgrade of the old room: %+v", r)
+		}
+		r = itRun(t, env, "", "rooms", "upgrade", up.ReplacementRoom, "--to", "no-such-version", "--yes")
+		if r.code != exitError || !strings.Contains(r.stderr, "can't create room version") {
+			t.Fatalf("unknown version: %+v", r)
+		}
+		// The admin created the replacement, so it can upgrade that one directly.
+		v12 := strings.TrimSpace(mustRun(t, env, "", "rooms", "upgrade", up.ReplacementRoom, "--to", "12", "--creators", owner, "--yes"))
+		if !strings.HasPrefix(v12, "!") {
+			t.Fatalf("v12 room id %q", v12)
+		}
+		rooms = append(rooms, v12)
+	})
+
 	t.Run("rooms and media", func(t *testing.T) {
 		alias := fmt.Sprintf("hs%d", stamp)
 		var cr struct {

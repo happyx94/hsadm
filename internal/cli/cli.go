@@ -203,11 +203,11 @@ func Run(ctx context.Context, args []string, env Env) int {
 	}
 	var ue *usageError
 	if errors.As(err, &ue) {
-		fmt.Fprintf(env.Stderr, "hsadm: %s\n\n", ue.msg)
+		fmt.Fprintf(env.Stderr, "hsadm: %s\n\n", clean(ue.msg))
 		printCommand(env.Stderr, g, cmd, fs)
 		return exitUsage
 	}
-	fmt.Fprintf(env.Stderr, "hsadm: %v\n", err)
+	fmt.Fprintf(env.Stderr, "hsadm: %s\n", clean(err.Error()))
 	if isNotFound(err) {
 		return exitNotFound
 	}

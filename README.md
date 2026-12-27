@@ -86,14 +86,24 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases.
 | Group | Commands |
 | --- | --- |
 | `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `lock` `shadow-ban` `whois` `devices` `rooms` `media` |
-| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `block` `unblock` |
+| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `block` `unblock` |
 | `tokens` | `list` `show` `create` `update` `delete` |
 | `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
 | `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
-| `server` | `version` `notice` |
+| `server` | `version` `room-versions` `notice` |
 
-Commands that can't be undone (deactivate, room delete, history purge, token delete, media delete and purge, event re-signing) refuse to run without
+Commands that can't be undone (deactivate, room delete, history purge, room upgrade, token delete, media delete and purge, event re-signing) refuse to run without
 `--yes`. A queued `bg resign` job can't be cancelled through the admin API.
+
+`rooms upgrade` replaces a room with one of another room version through the client API, as the token's user, which
+has to be in the room and allowed to send `m.room.tombstone`. `--make-admin` gets it there first if a local user is a
+room admin. From version 12 whoever upgrades becomes the new room's creator, so name the old owner with `--creators`:
+
+```sh
+hsadm rooms upgrade '!abc:example.org' --to 12 --make-admin --creators @owner:example.org --yes
+```
+
+It refuses rooms that are already tombstoned and lower versions unless you pass `--allow-downgrade`.
 
 `rooms purge-history` keeps events sent by local users unless you add `--delete-local`, so on a server that
 mostly talks to itself it frees little without it. Room state and the latest message are always kept.

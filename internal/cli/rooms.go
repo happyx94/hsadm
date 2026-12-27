@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,7 +15,7 @@ import (
 func roomsGroup() *group {
 	return &group{
 		name:  "rooms",
-		short: "list, show, block and delete rooms; purge room history",
+		short: "list, show, block, upgrade and delete rooms; purge room history",
 		commands: []*command{
 			{
 				name:  "list",
@@ -71,6 +73,19 @@ func roomsGroup() *group {
 				run: roomsPurgeHistory,
 			},
 			{name: "purge-status", args: "<purge-id>", short: "Show the status of a history purge.", run: roomsPurgeStatus},
+			{
+				name:  "upgrade",
+				args:  "<room-id>",
+				short: "Replace a room with one of another room version. Needs --yes. Prints the new room ID. From v12 the token's user becomes the new room's creator; keep the old owner on top with --creators.",
+				flags: func(fs *flag.FlagSet) {
+					fs.Bool("yes", false, "confirm")
+					fs.String("to", "", "room version for the new room (default: the server's default)")
+					fs.Bool("make-admin", false, "first make the token's user a room admin and join it (needs a local room admin); stays that way if the upgrade fails")
+					fs.String("creators", "", "comma-separated extra creators for the new room (room version 12+)")
+					fs.Bool("allow-downgrade", false, "allow a lower room version than the current one")
+				},
+				run: roomsUpgrade,
+			},
 			{name: "block", args: "<room-id>", short: "Block joins to a room.", run: roomsBlock(true)},
 			{name: "unblock", args: "<room-id>", short: "Unblock a room.", run: roomsBlock(false)},
 		},
@@ -473,4 +488,141 @@ func purgeFailed(p purgeResult) error {
 		return fmt.Errorf("purge %s failed", p.PurgeID)
 	}
 	return fmt.Errorf("purge %s failed: %s", p.PurgeID, p.Error)
+}
+
+type upgradeResult struct {
+	RoomID          string `json:"room_id"`
+	OldVersion      string `json:"old_version"`
+	NewVersion      string `json:"new_version"`
+	ReplacementRoom string `json:"replacement_room"`
+}
+
+func roomsUpgrade(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<room-id>"); err != nil {
+		return err
+	}
+	room := args[0]
+	if err := roomID(room); err != nil {
+		return err
+	}
+	var creators []string
+	for _, u := range strings.Split(str(fs, "creators"), ",") {
+		if u = strings.TrimSpace(u); u == "" {
+			continue
+		}
+		if !strings.HasPrefix(u, "@") || !strings.Contains(u, ":") {
+			return usagef("--creators wants user IDs like @alice:example.org, got %q", u)
+		}
+		creators = append(creators, u)
+	}
+	to := strings.TrimSpace(str(fs, "to"))
+	if !boolFlag(fs, "yes") {
+		return usagef("upgrading %s tombstones it and can't be undone; members have to move to the new room; pass --yes", room)
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	rv, err := c.Server.RoomVersions(ctx)
+	if err != nil {
+		return err
+	}
+	explicit := to != ""
+	if !explicit {
+		to = rv.Default
+	}
+	if !rv.IsAvailable(to) {
+		return fmt.Errorf("the server can't create room version %q; it supports %s", to, strings.Join(rv.Sorted(), ", "))
+	}
+	if !rv.IsStable(to) {
+		fmt.Fprintf(a.env.Stderr, "warning: room version %s is marked %s on this server\n", to, clean(rv.Available[to]))
+	}
+	d, err := c.Rooms.Get(ctx, room)
+	if err != nil {
+		return err
+	}
+	if repl, ok, err := tombstone(ctx, c, room); err != nil {
+		return err
+	} else if ok || d.Tombstoned {
+		if repl == "" {
+			repl = d.ReplacementRoom
+		}
+		return fmt.Errorf("%s was already upgraded; its replacement is %s", room, repl)
+	}
+	if d.Version == to {
+		if explicit {
+			return fmt.Errorf("%s is already room version %s", room, to)
+		}
+		return fmt.Errorf("%s is already on the server default, version %s; pass --to", room, to)
+	}
+	cur, curOK := roomVersionNumber(d.Version)
+	if tgt, ok := roomVersionNumber(to); ok && curOK && tgt < cur && !boolFlag(fs, "allow-downgrade") {
+		if !explicit {
+			return fmt.Errorf("the server default, version %s, is older than %s's version %s; pass --to", to, room, d.Version)
+		}
+		return fmt.Errorf("version %s is older than %s's version %s; pass --allow-downgrade to do it anyway", to, room, d.Version)
+	}
+	if tgt, ok := roomVersionNumber(to); ok && tgt < 12 && len(creators) > 0 {
+		return usagef("--creators needs room version 12 or later; %s would ignore it", to)
+	}
+	if tgt, ok := roomVersionNumber(to); (!ok || tgt >= 12) && len(creators) == 0 {
+		owner := d.Creator
+		if owner == "" {
+			owner = "the old owner"
+		}
+		fmt.Fprintf(a.env.Stderr, "warning: in version %s the token's user becomes the room's creator and outranks %s; add --creators to keep them on top\n", to, owner)
+	}
+	madeAdmin := false
+	if boolFlag(fs, "make-admin") {
+		if err := c.Rooms.MakeRoomAdmin(ctx, room, ""); err != nil {
+			return fmt.Errorf("make the token's user a room admin: %w", err)
+		}
+		madeAdmin = true
+		if _, err := c.Rooms.JoinSelf(ctx, room); err != nil {
+			return fmt.Errorf("join the token's user to the room (it now has power level 100 there): %w", err)
+		}
+	}
+	newID, err := c.Rooms.Upgrade(ctx, room, synapseadmin.UpgradeRoomRequest{NewVersion: to, AdditionalCreators: creators})
+	if err != nil {
+		if madeAdmin {
+			return fmt.Errorf("%w (note: the token's user is now joined to %s with power level 100)", err, room)
+		}
+		if synapseadmin.IsForbidden(err) {
+			return fmt.Errorf("%w (the token's user must be in the room and allowed to send m.room.tombstone; --make-admin can arrange that)", err)
+		}
+		return err
+	}
+	fmt.Fprintf(a.env.Stderr, "upgraded %s from version %s to %s; members move when their clients follow the tombstone\n", room, clean(d.Version), to)
+	return a.done(upgradeResult{RoomID: room, OldVersion: d.Version, NewVersion: to, ReplacementRoom: newID}, "%s", clean(newID))
+}
+
+// tombstone reads the room's current m.room.tombstone, which the admin
+// room details only show once background stats catch up.
+func tombstone(ctx context.Context, c *synapseadmin.Client, room string) (replacement string, ok bool, err error) {
+	st, err := c.Rooms.State(ctx, room)
+	if err != nil {
+		return "", false, err
+	}
+	for _, raw := range st {
+		var ev struct {
+			Type     string  `json:"type"`
+			StateKey *string `json:"state_key"`
+			Content  struct {
+				ReplacementRoom string `json:"replacement_room"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(raw, &ev) == nil && ev.Type == "m.room.tombstone" && ev.StateKey != nil && *ev.StateKey == "" {
+			return ev.Content.ReplacementRoom, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// roomVersionNumber parses plain numeric room versions like "11".
+func roomVersionNumber(v string) (int, bool) {
+	if v == "" || len(v) > 6 || (len(v) > 1 && v[0] == '0') {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	return n, err == nil && n >= 0
 }

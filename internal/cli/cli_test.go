@@ -300,6 +300,8 @@ func TestDestructiveNeedsYes(t *testing.T) {
 		{"media", "purge-remote", "--before", "30d"},
 		{"rooms", "purge-history", "!r:example.org", "--before", "90d"},
 		{"rooms", "purge-history", "!r:example.org", "--event", "$e"},
+		{"rooms", "upgrade", "!r:example.org"},
+		{"rooms", "upgrade", "!r:example.org", "--to", "11"},
 	} {
 		r := f.run(t, "", args...)
 		if r.code != exitUsage || !strings.Contains(r.stderr, "--yes") {
@@ -848,4 +850,157 @@ func TestRoomsPurgeHistory(t *testing.T) {
 	if got := len(f.requests()); got != sent {
 		t.Fatalf("%d requests from bad usage", got-sent)
 	}
+}
+
+const capsJSON = `{"capabilities":{"m.room_versions":{"default":"10","available":{"9":"stable","10":"stable","11":"stable","12":"stable","org.matrix.msc9999":"unstable"}}}}`
+
+func TestServerRoomVersions(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_matrix/client/v3/capabilities", 200, capsJSON)
+	r := f.run(t, "", "server", "room-versions")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(lines) != 6 || !strings.HasPrefix(lines[1], "9 ") || !strings.Contains(lines[2], "yes") ||
+		!strings.HasPrefix(lines[5], "org.matrix.msc9999") || !strings.Contains(lines[5], "unstable") {
+		t.Fatalf("table:\n%s", r.stdout)
+	}
+	r = f.run(t, "", "server", "room-versions", "--json")
+	if out := mustMap(t, r.stdout); out["default"] != "10" {
+		t.Fatalf("json %+v", r)
+	}
+}
+
+func TestRoomsUpgrade(t *testing.T) {
+	f := newFake(t)
+	f.on("GET /_matrix/client/v3/capabilities", 200, capsJSON)
+	f.on("GET /_synapse/admin/v1/rooms/%21r:example.org", 200, `{"room_id":"!r:example.org","version":"9","creator":"@owner:example.org"}`)
+	f.on("GET /_synapse/admin/v1/rooms/%21r:example.org/state", 200, `{"state":[{"type":"m.room.create","state_key":"","content":{}}]}`)
+	f.on("POST /_matrix/client/v3/rooms/%21r:example.org/upgrade", 200, `{"replacement_room":"!new:example.org"}`)
+
+	// Default version, plain text, no v12 warning below 12.
+	r := f.run(t, "", "rooms", "upgrade", "!r:example.org", "--yes")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "!new:example.org" || !strings.Contains(r.stderr, "from version 9 to 10") || strings.Contains(r.stderr, "warning") {
+		t.Fatalf("%+v", r)
+	}
+	reqs := f.requests()
+	body := mustMap(t, reqs[len(reqs)-1].body)
+	if body["new_version"] != "10" || len(body) != 1 {
+		t.Fatalf("body %v", body)
+	}
+
+	// Explicit version, creators, --make-admin, JSON.
+	f.on("POST /_synapse/admin/v1/rooms/%21r:example.org/make_room_admin", 200, `{}`)
+	f.on("POST /_matrix/client/v3/join/%21r:example.org", 200, `{"room_id":"!r:example.org"}`)
+	n := len(f.requests())
+	r = f.run(t, "", "rooms", "upgrade", "!r:example.org", "--to", "12", "--creators", "@a:example.org, @b:example.org", "--make-admin", "--yes", "--json")
+	if r.code != 0 || strings.Contains(r.stderr, "warning") {
+		t.Fatalf("%+v", r)
+	}
+	var out upgradeResult
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out != (upgradeResult{"!r:example.org", "9", "12", "!new:example.org"}) {
+		t.Fatalf("out %+v", out)
+	}
+	var paths []string
+	for _, q := range f.requests()[n:] {
+		paths = append(paths, q.method+" "+q.path)
+	}
+	want := []string{
+		"GET /_matrix/client/v3/capabilities",
+		"GET /_synapse/admin/v1/rooms/%21r:example.org",
+		"GET /_synapse/admin/v1/rooms/%21r:example.org/state",
+		"POST /_synapse/admin/v1/rooms/%21r:example.org/make_room_admin",
+		"POST /_matrix/client/v3/join/%21r:example.org",
+		"POST /_matrix/client/v3/rooms/%21r:example.org/upgrade",
+	}
+	if strings.Join(paths, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests:\n%s", strings.Join(paths, "\n"))
+	}
+	reqs = f.requests()
+	body = mustMap(t, reqs[len(reqs)-1].body)
+	if cr, _ := body["additional_creators"].([]any); body["new_version"] != "12" || len(cr) != 2 || cr[1] != "@b:example.org" {
+		t.Fatalf("upgrade body %v", body)
+	}
+
+	// v12 without creators warns and names the old owner.
+	r = f.run(t, "", "rooms", "upgrade", "!r:example.org", "--to", "12", "--yes")
+	if r.code != 0 || !strings.Contains(r.stderr, "outranks @owner:example.org") {
+		t.Fatalf("v12 warning %+v", r)
+	}
+	// Unstable version warns but goes ahead.
+	r = f.run(t, "", "rooms", "upgrade", "!r:example.org", "--to", "org.matrix.msc9999", "--yes")
+	if r.code != 0 || !strings.Contains(r.stderr, "marked unstable") {
+		t.Fatalf("unstable %+v", r)
+	}
+
+	// Refusals that make no upgrade call.
+	f.on("GET /_synapse/admin/v1/rooms/%21v11:example.org", 200, `{"room_id":"!v11:example.org","version":"11"}`)
+	f.on("GET /_synapse/admin/v1/rooms/%21v11:example.org/state", 200, `{"state":[]}`)
+	f.on("GET /_synapse/admin/v1/rooms/%21v10:example.org", 200, `{"room_id":"!v10:example.org","version":"10"}`)
+	f.on("GET /_synapse/admin/v1/rooms/%21v10:example.org/state", 200, `{"state":[]}`)
+	// Tombstone already in state, though the admin details lag behind.
+	f.on("GET /_synapse/admin/v1/rooms/%21t:example.org", 200, `{"room_id":"!t:example.org","version":"9","tombstoned":false}`)
+	f.on("GET /_synapse/admin/v1/rooms/%21t:example.org/state", 200, `{"state":[{"type":"m.room.tombstone","state_key":"","content":{"replacement_room":"!n:example.org"}}]}`)
+	n = len(f.requests())
+	for _, c := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"!r:example.org", "--to", "99"}, exitError, "supports 9, 10, 11, 12, org.matrix.msc9999"},
+		{[]string{"!r:example.org", "--to", "9"}, exitError, "already room version 9"},
+		{[]string{"!r:example.org", "--creators", "bob"}, exitUsage, "--creators"},
+		{[]string{"!r:example.org", "--to", "11", "--creators", "@a:example.org"}, exitUsage, "needs room version 12"},
+		{[]string{"!v11:example.org"}, exitError, "older than !v11:example.org's version 11; pass --to"},
+		{[]string{"!v11:example.org", "--to", "9"}, exitError, "--allow-downgrade"},
+		{[]string{"!v10:example.org"}, exitError, "already on the server default"},
+		{[]string{"!t:example.org"}, exitError, "replacement is !n:example.org"},
+	} {
+		r := f.run(t, "", append([]string{"rooms", "upgrade", "--yes"}, c.args...)...)
+		if r.code != c.code || !strings.Contains(r.stderr, c.want) {
+			t.Errorf("%v: %+v", c.args, r)
+		}
+	}
+	for _, q := range f.requests()[n:] {
+		if strings.HasSuffix(q.path, "/upgrade") {
+			t.Fatalf("upgrade sent on a refused run")
+		}
+	}
+
+	// --allow-downgrade goes through.
+	f.on("POST /_matrix/client/v3/rooms/%21v11:example.org/upgrade", 200, `{"replacement_room":"!down:example.org"}`)
+	if r := f.run(t, "", "rooms", "upgrade", "!v11:example.org", "--to", "9", "--allow-downgrade", "--yes"); r.code != 0 || strings.TrimSpace(r.stdout) != "!down:example.org" {
+		t.Fatalf("allow-downgrade %+v", r)
+	}
+
+	// Forbidden without --make-admin gets a hint; with it, a note about the leftover power.
+	f.on("POST /_matrix/client/v3/rooms/%21r:example.org/upgrade", 403, `{"errcode":"M_FORBIDDEN","error":"not in room"}`)
+	r = f.run(t, "", "rooms", "upgrade", "!r:example.org", "--yes")
+	if r.code != exitError || !strings.Contains(r.stderr, "--make-admin can arrange") {
+		t.Fatalf("forbidden %+v", r)
+	}
+	r = f.run(t, "", "rooms", "upgrade", "!r:example.org", "--make-admin", "--yes")
+	if r.code != exitError || !strings.Contains(r.stderr, "now joined to !r:example.org with power level 100") {
+		t.Fatalf("forbidden after make-admin %+v", r)
+	}
+
+	// Server text in errors is cleaned of control characters.
+	f.on("POST /_matrix/client/v3/rooms/%21r:example.org/upgrade", 400, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"bad\\u001b[31m\"}")
+	r = f.run(t, "", "rooms", "upgrade", "!r:example.org", "--yes")
+	if r.code != exitError || strings.ContainsRune(r.stderr, 0x1b) {
+		t.Fatalf("escape not cleaned %q", r.stderr)
+	}
+}
+
+func mustMap(t *testing.T, s string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		t.Fatalf("bad JSON %q: %v", s, err)
+	}
+	return m
 }
