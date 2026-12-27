@@ -70,11 +70,17 @@ func kv(w io.Writer, pairs ...any) error {
 // terminal.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || isBidi(r) {
 			return ' '
 		}
 		return r
 	}, s)
+}
+
+// isBidi matches bidi embedding, override and isolate marks, which can make
+// text display in a different order than it is stored.
+func isBidi(r rune) bool {
+	return (r >= '\u202A' && r <= '\u202E') || (r >= '\u2066' && r <= '\u2069')
 }
 
 // msTime formats Unix milliseconds in UTC; 0 gives "".

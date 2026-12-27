@@ -468,6 +468,105 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("join, make-admin and reports", func(t *testing.T) {
+		// bad owns a private room the admin isn't in.
+		bad := fmt.Sprintf("@hsrep%d:%s", stamp, server)
+		mate := fmt.Sprintf("@hsmate%d:%s", stamp, server)
+		for _, u := range []string{bad, mate} {
+			client(t, env, "PUT", "/_synapse/admin/v2/users/"+url.PathEscape(u), "application/json", []byte(`{}`), nil)
+			t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", u, "--yes") })
+		}
+		var login struct {
+			AccessToken string `json:"access_token"`
+		}
+		client(t, env, "POST", "/_synapse/admin/v1/users/"+url.PathEscape(bad)+"/login", "application/json", []byte(`{}`), &login)
+		badEnv := map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_TOKEN": login.AccessToken}
+		var cr struct {
+			RoomID string `json:"room_id"`
+		}
+		client(t, badEnv, "POST", "/_matrix/client/v3/createRoom", "application/json",
+			[]byte(`{"name":"CLI reports","preset":"private_chat"}`), &cr)
+		t.Cleanup(func() { itRun(t, env, "", "rooms", "delete", cr.RoomID, "--yes") })
+
+		if r := itRun(t, env, "", "rooms", "join", cr.RoomID); r.code != exitError || !strings.Contains(r.stderr, "make-admin") {
+			t.Fatalf("join before make-admin: %+v", r)
+		}
+		mustRun(t, env, "", "rooms", "make-admin", cr.RoomID)
+		var j struct {
+			RoomID string `json:"room_id"`
+		}
+		mustJSON(t, mustRun(t, env, "", "rooms", "join", cr.RoomID, "--json"), &j)
+		if j.RoomID != cr.RoomID {
+			t.Fatalf("join self: %+v", j)
+		}
+		mustRun(t, env, "", "rooms", "join", cr.RoomID, "--user", mate)
+		var members []string
+		mustJSON(t, mustRun(t, env, "", "rooms", "members", cr.RoomID, "--json"), &members)
+		if !slices.Contains(members, who.UserID) || !slices.Contains(members, mate) {
+			t.Fatalf("members after joins: %v", members)
+		}
+
+		var sent struct {
+			EventID string `json:"event_id"`
+		}
+		client(t, badEnv, "PUT", "/_matrix/client/v3/rooms/"+url.PathEscape(cr.RoomID)+"/send/m.room.message/hsrep1", "application/json",
+			[]byte(`{"msgtype":"m.text","body":"cheap pills"}`), &sent)
+		client(t, env, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(cr.RoomID)+"/report/"+url.PathEscape(sent.EventID), "application/json",
+			[]byte(`{"reason":"spam","score":-90}`), nil)
+		var reps []struct {
+			ID      int64  `json:"id"`
+			EventID string `json:"event_id"`
+			Sender  string `json:"sender"`
+			UserID  string `json:"user_id"`
+			Reason  string `json:"reason"`
+			Score   *int   `json:"score"`
+		}
+		// The list joins room stats, which Synapse fills in the background.
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			mustJSON(t, mustRun(t, env, "", "reports", "list", "--sender", bad, "--json"), &reps)
+			if len(reps) == 1 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if len(reps) != 1 || reps[0].EventID != sent.EventID || reps[0].UserID != who.UserID || reps[0].Reason != "spam" ||
+			reps[0].Score == nil || *reps[0].Score != -90 {
+			t.Fatalf("reports list: %+v", reps)
+		}
+		id := fmt.Sprint(reps[0].ID)
+		if out := mustRun(t, env, "", "reports", "show", id); !strings.Contains(out, "cheap pills") || !strings.Contains(out, bad) {
+			t.Errorf("reports show:\n%s", out)
+		}
+		mustRun(t, env, "", "reports", "delete", id, "--yes")
+		if r := itRun(t, env, "", "reports", "show", id); r.code != exitNotFound {
+			t.Errorf("show after delete: %+v", r)
+		}
+
+		if r := itRun(t, env, "", "reports", "users", "--limit", "1"); strings.Contains(r.stderr, "1.152") {
+			t.Skip("user reports need Synapse 1.152+")
+		}
+		client(t, env, "POST", "/_matrix/client/v3/users/"+url.PathEscape(bad)+"/report", "application/json",
+			[]byte(`{"reason":"spam account"}`), nil)
+		var ureps []struct {
+			ID           int64  `json:"id"`
+			TargetUserID string `json:"target_user_id"`
+			Reason       string `json:"reason"`
+		}
+		mustJSON(t, mustRun(t, env, "", "reports", "users", "--target", bad, "--json"), &ureps)
+		if len(ureps) != 1 || ureps[0].TargetUserID != bad || ureps[0].Reason != "spam account" {
+			t.Fatalf("user reports: %+v", ureps)
+		}
+		uid := fmt.Sprint(ureps[0].ID)
+		if out := mustRun(t, env, "", "reports", "user-show", uid); !strings.Contains(out, "spam account") {
+			t.Errorf("user-show:\n%s", out)
+		}
+		mustRun(t, env, "", "reports", "user-delete", uid, "--yes")
+		if r := itRun(t, env, "", "reports", "user-show", uid); r.code != exitNotFound {
+			t.Errorf("user-show after delete: %+v", r)
+		}
+	})
+
 	t.Run("background updates", func(t *testing.T) {
 		var st map[string]any
 		mustJSON(t, mustRun(t, env, "", "bg", "status", "--json"), &st)

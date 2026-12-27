@@ -51,6 +51,12 @@ hsadm rooms list --order-by joined_members --dir b --limit 20
 hsadm rooms delete '!abc:example.org' --block --yes --wait
 hsadm rooms delete-status --room '!abc:example.org'
 hsadm rooms purge-history '!abc:example.org' --before 365d --yes --wait
+hsadm rooms make-admin '!abc:example.org' && hsadm rooms join '!abc:example.org'
+
+hsadm reports list --limit 20
+hsadm reports show 42
+hsadm reports list --sender @spammer:example.org --json | jq -r '.[].id'
+hsadm reports users --target @spammer:example.org
 
 hsadm tokens create --uses 5 --expires 7d
 hsadm tokens update abcd1234 --uses unlimited --expires never
@@ -79,20 +85,21 @@ hsadm users list --order-by creation_ts --json |
 Run `hsadm`, `hsadm <group>` or `hsadm <group> <command> -h` for the full list of commands and flags. Global flags
 (`--url`, `--token-file`, `--json`, `--timeout`) can go before the group, after it or after the command. Flags can go
 before or after arguments; put `--` before an argument that starts with `-`. Tri-state filters such as `--admins`
-take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases.
+take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases; `rooms join` and `rooms make-admin` also take aliases.
 
 ## Commands
 
 | Group | Commands |
 | --- | --- |
 | `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `lock` `shadow-ban` `whois` `devices` `rooms` `media` |
-| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `block` `unblock` |
+| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `join` `make-admin` `block` `unblock` |
+| `reports` | `list` `show` `delete` `users` `user-show` `user-delete` |
 | `tokens` | `list` `show` `create` `update` `delete` |
 | `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
 | `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
 | `server` | `version` `room-versions` `notice` |
 
-Commands that can't be undone (deactivate, room delete, history purge, room upgrade, token delete, media delete and purge, event re-signing) refuse to run without
+Commands that can't be undone (deactivate, room delete, history purge, room upgrade, token delete, report delete, media delete and purge, event re-signing) refuse to run without
 `--yes`. A queued `bg resign` job can't be cancelled through the admin API.
 
 `rooms upgrade` replaces a room with one of another room version through the client API, as the token's user, which
@@ -107,6 +114,12 @@ It refuses rooms that are already tombstoned and lower versions unless you pass 
 
 `rooms purge-history` keeps events sent by local users unless you add `--delete-local`, so on a server that
 mostly talks to itself it frees little without it. Room state and the latest message are always kept.
+
+`reports` covers abuse reports users file from their clients: `list`, `show` and `delete` for reported events,
+`users`, `user-show` and `user-delete` for reported users (Synapse 1.152+). Deleting a report leaves the event and
+the user alone. `rooms make-admin` raises a local user to the level of the room's most powerful local member and invites
+it to private rooms; `rooms join` then accepts that invite for the token's user, or force-joins another local user with
+`--user`.
 
 `users lock` keeps the account and its sessions, but every API call fails with `M_USER_LOCKED` until it's unlocked.
 

@@ -15,7 +15,7 @@ import (
 func roomsGroup() *group {
 	return &group{
 		name:  "rooms",
-		short: "list, show, block, upgrade and delete rooms; purge room history",
+		short: "list, show, join, block, upgrade and delete rooms; purge room history",
 		commands: []*command{
 			{
 				name:  "list",
@@ -85,6 +85,25 @@ func roomsGroup() *group {
 					fs.Bool("allow-downgrade", false, "allow a lower room version than the current one")
 				},
 				run: roomsUpgrade,
+			},
+			{
+				name:  "join",
+				args:  "<room-id|alias>",
+				short: "Join the token's user to a room, accepting an invite if there is one. With --user, force-join that local user instead; for a non-public room the token's user must be in it and allowed to invite.",
+				flags: func(fs *flag.FlagSet) {
+					fs.String("user", "", "local user to force-join")
+					fs.String("via", "", "comma-separated servers to join through (token's user only)")
+				},
+				run: roomsJoin,
+			},
+			{
+				name:  "make-admin",
+				args:  "<room-id|alias>",
+				short: "Give a local user the power level of the room's most powerful local member, sent by that member. Private rooms also get an invite. Defaults to the token's user.",
+				flags: func(fs *flag.FlagSet) {
+					fs.String("user", "", "local user to promote (default: the token's user)")
+				},
+				run: roomsMakeAdmin,
 			},
 			{name: "block", args: "<room-id>", short: "Block joins to a room.", run: roomsBlock(true)},
 			{name: "unblock", args: "<room-id>", short: "Unblock a room.", run: roomsBlock(false)},
@@ -625,4 +644,85 @@ func roomVersionNumber(v string) (int, bool) {
 	}
 	n, err := strconv.Atoi(v)
 	return n, err == nil && n >= 0
+}
+
+func roomOrAlias(s string) error {
+	if !strings.HasPrefix(s, "!") && !strings.HasPrefix(s, "#") {
+		return usagef("want a room ID (!...) or alias (#...), not %q", s)
+	}
+	return nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func roomsJoin(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<room-id|alias>"); err != nil {
+		return err
+	}
+	if err := roomOrAlias(args[0]); err != nil {
+		return err
+	}
+	user, via := str(fs, "user"), splitList(str(fs, "via"))
+	if user != "" && len(via) > 0 {
+		return usagef("--via only works without --user")
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	var joined string
+	if user != "" {
+		joined, err = c.Rooms.JoinUser(ctx, args[0], user)
+	} else {
+		joined, err = c.Rooms.JoinSelf(ctx, args[0], via...)
+	}
+	if err != nil {
+		if user == "" && synapseadmin.IsForbidden(err) {
+			return fmt.Errorf("%w (for a private room run \"hsadm rooms make-admin\" first; it sends an invite)", err)
+		}
+		return err
+	}
+	who := user
+	if who == "" {
+		who = "the token's user"
+	}
+	out := map[string]any{"room_id": joined}
+	if user != "" {
+		out["user_id"] = user
+	}
+	return a.done(out, "joined %s to %s", clean(who), clean(joined))
+}
+
+func roomsMakeAdmin(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<room-id|alias>"); err != nil {
+		return err
+	}
+	if err := roomOrAlias(args[0]); err != nil {
+		return err
+	}
+	user := str(fs, "user")
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	if err := c.Rooms.MakeRoomAdmin(ctx, args[0], user); err != nil {
+		return err
+	}
+	who := user
+	if who == "" {
+		who = "the token's user"
+	}
+	out := map[string]any{"room_id": args[0], "room_admin": true}
+	if user != "" {
+		out["user_id"] = user
+	}
+	return a.done(out, "made %s a room admin in %s", clean(who), clean(args[0]))
 }
