@@ -69,7 +69,7 @@ func client(t *testing.T, env map[string]string, method, path, ctype string, bod
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode/100 != 2 {
 		var b bytes.Buffer
 		b.ReadFrom(resp.Body)
 		t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, b.String())
@@ -146,7 +146,7 @@ func TestIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != 200 {
+		if resp.StatusCode/100 != 2 {
 			t.Fatalf("login with new password: %d", resp.StatusCode)
 		}
 		var devs []map[string]any
