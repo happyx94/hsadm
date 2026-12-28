@@ -50,6 +50,7 @@ jobs:
       - name: Start Postgres
         if: matrix.db == 'postgres'
         run: |
+          for i in 1 2 3; do docker pull -q postgres:17 && break; [ "$i" = 3 ] && exit 1; sleep 15; done
           docker run -d --name pg --network host \
             -e POSTGRES_USER=synapse -e POSTGRES_PASSWORD=synapse -e POSTGRES_DB=synapse \
             -e POSTGRES_INITDB_ARGS="--encoding=UTF8 --lc-collate=C --lc-ctype=C" \
@@ -61,6 +62,7 @@ jobs:
       - name: Start Synapse
         run: |
           mkdir -p synapse-data
+          for i in 1 2 3; do docker pull -q "$SYNAPSE_IMAGE" && break; [ "$i" = 3 ] && exit 1; sleep 15; done
           docker run --rm -v "$PWD/synapse-data:/data" \
             -e SYNAPSE_SERVER_NAME=example.test -e SYNAPSE_REPORT_STATS=no \
             "$SYNAPSE_IMAGE" generate
@@ -76,11 +78,7 @@ jobs:
           PY
           fi
           docker run -d --name synapse --network host -v "$PWD/synapse-data:/data" "$SYNAPSE_IMAGE"
-          for i in $(seq 1 60); do
-            curl -fsS http://127.0.0.1:8008/health && break
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:8008/health
+          bash .github/scripts/wait-for-service.sh http://127.0.0.1:8008/health synapse 300
       - name: Create admin and log in
         run: |
           PW="$(openssl rand -hex 16)"
@@ -133,6 +131,7 @@ jobs:
       - name: Start two federating servers
         run: |
           docker network create fed
+          for i in 1 2 3; do docker pull -q "$SYNAPSE_IMAGE" && break; [ "$i" = 3 ] && exit 1; sleep 15; done
           port=8008
           for hs in hs1 hs2; do
             mkdir -p "fed/$hs" "fed/$hs-tls"
@@ -150,13 +149,8 @@ jobs:
               -v "$PWD/fed/$hs:/data" -v "$PWD/fed/$hs-tls:/tls:ro" "$SYNAPSE_IMAGE"
             port=$((port + 1))
           done
-          for port in 8008 8009; do
-            for i in $(seq 1 60); do
-              curl -fsS "http://127.0.0.1:$port/health" && break
-              sleep 2
-            done
-            curl -fsS "http://127.0.0.1:$port/health"
-          done
+          bash .github/scripts/wait-for-service.sh http://127.0.0.1:8008/health hs1 300
+          bash .github/scripts/wait-for-service.sh http://127.0.0.1:8009/health hs2 300
       - name: Create admins and log in
         run: |
           port=8008
