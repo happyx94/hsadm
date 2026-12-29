@@ -15,7 +15,7 @@ import (
 func roomsGroup() *group {
 	return &group{
 		name:  "rooms",
-		short: "list, show, join, block, upgrade and delete rooms; purge room history",
+		short: "list, show, join, block, upgrade and delete rooms; read and purge room history",
 		commands: []*command{
 			{
 				name:  "list",
@@ -107,6 +107,19 @@ func roomsGroup() *group {
 			},
 			{name: "block", args: "<room-id>", short: "Block joins to a room.", run: roomsBlock(true)},
 			{name: "unblock", args: "<room-id>", short: "Unblock a room.", run: roomsBlock(false)},
+			{
+				name:  "messages",
+				args:  "<room-id>",
+				short: "Print one page of a room's events, newest first. The token for the next page goes to stderr.",
+				flags: func(fs *flag.FlagSet) {
+					fs.String("dir", "b", "b (newest first) or f (oldest first)")
+					fs.Int("limit", 20, "events per page")
+					fs.String("from", "", "page token from an earlier call")
+					fs.String("type", "", "comma separated event types to keep, e.g. m.room.message")
+					fs.String("sender", "", "comma separated senders to keep")
+				},
+				run: roomsMessages,
+			},
 		},
 	}
 }

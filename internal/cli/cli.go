@@ -350,17 +350,35 @@ func (a *app) api() (*synapseadmin.Client, error) {
 	if a.client != nil {
 		return a.client, nil
 	}
-	base := a.url
-	if base == "" {
-		base = a.env.Getenv("SYNAPSE_URL")
-	}
-	if base == "" {
-		return nil, errors.New("no homeserver URL: set SYNAPSE_URL or pass --url")
+	base, err := a.baseURL()
+	if err != nil {
+		return nil, err
 	}
 	tok, err := a.token()
 	if err != nil {
 		return nil, err
 	}
+	c, err := synapseadmin.New(base, tok, a.clientOptions()...)
+	if err != nil {
+		return nil, err
+	}
+	a.client = c
+	return c, nil
+}
+
+func (a *app) baseURL() (string, error) {
+	base := a.url
+	if base == "" {
+		base = a.env.Getenv("SYNAPSE_URL")
+	}
+	if base == "" {
+		return "", errors.New("no homeserver URL: set SYNAPSE_URL or pass --url")
+	}
+	return base, nil
+}
+
+// clientOptions returns the HTTP settings every request uses.
+func (a *app) clientOptions() []synapseadmin.Option {
 	hc := a.env.HTTPClient
 	if hc == nil {
 		hc = &http.Client{}
@@ -382,15 +400,10 @@ func (a *app) api() (*synapseadmin.Client, error) {
 		}
 		return nil
 	}
-	hc = &cp
-	c, err := synapseadmin.New(base, tok,
-		synapseadmin.WithHTTPClient(hc),
-		synapseadmin.WithUserAgent("hsadm/"+version()))
-	if err != nil {
-		return nil, err
+	return []synapseadmin.Option{
+		synapseadmin.WithHTTPClient(&cp),
+		synapseadmin.WithUserAgent("hsadm/" + version()),
 	}
-	a.client = c
-	return c, nil
 }
 
 func (a *app) token() (string, error) {

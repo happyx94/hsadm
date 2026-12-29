@@ -594,4 +594,163 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("resign %v", rs)
 		}
 	})
+
+	t.Run("moderation", func(t *testing.T) {
+		uid := fmt.Sprintf("@mod%d:%s", stamp, server)
+		mustRun(t, env, "mod-pass\n", "users", "create", uid, "--password-stdin")
+		t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", uid, "--yes") })
+		var login struct {
+			AccessToken string `json:"access_token"`
+		}
+		client(t, env, "POST", "/_synapse/admin/v1/users/"+url.PathEscape(uid)+"/login", "application/json", []byte(`{}`), &login)
+		userEnv := map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_TOKEN": login.AccessToken}
+
+		var cr struct {
+			RoomID string `json:"room_id"`
+		}
+		client(t, env, "POST", "/_matrix/client/v3/createRoom", "application/json", []byte(`{"name":"Moderation","preset":"public_chat"}`), &cr)
+		t.Cleanup(func() { itRun(t, env, "", "rooms", "delete", cr.RoomID, "--yes") })
+		client(t, userEnv, "POST", "/_matrix/client/v3/join/"+url.PathEscape(cr.RoomID), "application/json", []byte(`{}`), nil)
+		for i, body := range []string{"first spam", "second spam"} {
+			client(t, userEnv, "PUT", fmt.Sprintf("/_matrix/client/v3/rooms/%s/send/m.room.message/mod%d", url.PathEscape(cr.RoomID), i),
+				"application/json", []byte(`{"msgtype":"m.text","body":"`+body+`"}`), nil)
+		}
+
+		var page struct {
+			Chunk []struct {
+				Sender  string         `json:"sender"`
+				Content map[string]any `json:"content"`
+			} `json:"chunk"`
+			End string `json:"end"`
+		}
+		mustJSON(t, mustRun(t, env, "", "rooms", "messages", cr.RoomID, "--type", "m.room.message", "--json"), &page)
+		if len(page.Chunk) != 2 || page.Chunk[0].Content["body"] != "second spam" || page.Chunk[1].Sender != uid {
+			t.Fatalf("messages: %+v", page)
+		}
+		if out := mustRun(t, env, "", "rooms", "messages", cr.RoomID, "--sender", uid); !strings.Contains(out, "first spam") {
+			t.Errorf("messages table:\n%s", out)
+		}
+
+		var mem map[string]string
+		mustJSON(t, mustRun(t, env, "", "users", "memberships", uid, "--json"), &mem)
+		if mem[cr.RoomID] != "join" {
+			t.Errorf("memberships: %v", mem)
+		}
+
+		mustRun(t, env, "", "users", "suspend", uid, "true")
+		var u map[string]any
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["suspended"] != true {
+			t.Errorf("not suspended: %v", u)
+		}
+		mustRun(t, env, "", "users", "suspend", uid, "false")
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["suspended"] == true {
+			t.Errorf("still suspended: %v", u)
+		}
+
+		if out := mustRun(t, env, "", "users", "ratelimit", uid); !strings.Contains(out, "no override") {
+			t.Errorf("fresh ratelimit: %s", out)
+		}
+		mustRun(t, env, "", "users", "set-ratelimit", uid, "3", "7")
+		var rl struct {
+			Override *struct {
+				MessagesPerSecond int `json:"messages_per_second"`
+				BurstCount        int `json:"burst_count"`
+			} `json:"override"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "ratelimit", uid, "--json"), &rl)
+		if rl.Override == nil || rl.Override.MessagesPerSecond != 3 || rl.Override.BurstCount != 7 {
+			t.Errorf("ratelimit after set: %+v", rl.Override)
+		}
+		mustRun(t, env, "", "users", "clear-ratelimit", uid)
+		mustJSON(t, mustRun(t, env, "", "users", "ratelimit", uid, "--json"), &rl)
+		if rl.Override != nil {
+			t.Errorf("ratelimit after clear: %+v", rl.Override)
+		}
+
+		var ps []any
+		mustJSON(t, mustRun(t, env, "", "users", "pushers", uid, "--json"), &ps)
+		if len(ps) != 0 {
+			t.Errorf("pushers: %v", ps)
+		}
+		client(t, userEnv, "PUT", "/_matrix/client/v3/user/"+url.PathEscape(uid)+"/account_data/org.example.it", "application/json", []byte(`{"n":1}`), nil)
+		var ad struct {
+			Global map[string]any `json:"global"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "account-data", uid), &ad)
+		if ad.Global["org.example.it"] == nil {
+			t.Errorf("account data: %+v", ad)
+		}
+
+		mustRun(t, env, "", "users", "create-device", uid, "ITBRIDGE")
+		var devs []struct {
+			DeviceID string `json:"device_id"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "devices", uid, "--json"), &devs)
+		if !slices.ContainsFunc(devs, func(d struct {
+			DeviceID string `json:"device_id"`
+		}) bool {
+			return d.DeviceID == "ITBRIDGE"
+		}) {
+			t.Fatalf("device not created: %+v", devs)
+		}
+		mustRun(t, env, "", "users", "delete-devices", uid, "ITBRIDGE", "--yes")
+		mustJSON(t, mustRun(t, env, "", "users", "devices", uid, "--json"), &devs)
+		for _, d := range devs {
+			if d.DeviceID == "ITBRIDGE" {
+				t.Errorf("device still there after delete-devices")
+			}
+		}
+
+		var rr struct {
+			RedactID         string            `json:"redact_id"`
+			Status           string            `json:"status"`
+			FailedRedactions map[string]string `json:"failed_redactions"`
+		}
+		// --since also exercises the server version check (1.157+).
+		mustJSON(t, mustRun(t, env, "", "users", "redact", uid, "--rooms", cr.RoomID, "--since", "1d", "--reason", "spam", "--yes", "--wait", "--poll", "500ms", "--json"), &rr)
+		if rr.RedactID == "" || rr.Status != "complete" || len(rr.FailedRedactions) != 0 {
+			t.Fatalf("redact: %+v", rr)
+		}
+		if out := mustRun(t, env, "", "users", "redact-status", rr.RedactID); !strings.Contains(out, "complete") {
+			t.Errorf("redact-status: %s", out)
+		}
+	})
+
+	t.Run("register", func(t *testing.T) {
+		secret := os.Getenv("SYNAPSE_SHARED_SECRET")
+		if secret == "" {
+			t.Skip("SYNAPSE_SHARED_SECRET not set")
+		}
+		local := fmt.Sprintf("reg%d", stamp)
+		uid := "@" + local + ":" + server
+		tokFile := t.TempDir() + "/tok"
+		regEnv := map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_SHARED_SECRET": secret}
+		out := mustRun(t, regEnv, "reg-pass\n", "users", "register", local, "--password-stdin", "--displayname", "Registered", "--token-out", tokFile)
+		t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", uid, "--yes") })
+		if !strings.Contains(out, "registered "+uid) {
+			t.Fatalf("register: %s", out)
+		}
+		b, err := os.ReadFile(tokFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var me struct {
+			UserID string `json:"user_id"`
+		}
+		client(t, map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_TOKEN": strings.TrimSpace(string(b))}, "GET", "/_matrix/client/v3/account/whoami", "application/json", nil, &me)
+		if me.UserID != uid {
+			t.Errorf("whoami with the new token: %s", me.UserID)
+		}
+		var u map[string]any
+		mustJSON(t, mustRun(t, env, "", "users", "show", uid, "--json"), &u)
+		if u["displayname"] != "Registered" || u["admin"] != false {
+			t.Errorf("registered user: %v", u)
+		}
+		bad := map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_SHARED_SECRET": "wrong-" + secret}
+		if r := itRun(t, bad, "pw\n", "users", "register", local+"x", "--password-stdin"); r.code != exitError || strings.Contains(r.stderr, secret) {
+			t.Errorf("wrong secret: code %d, secret in stderr: %v", r.code, strings.Contains(r.stderr, secret))
+		}
+	})
 }

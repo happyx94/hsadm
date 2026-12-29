@@ -46,12 +46,16 @@ hsadm users reset-password @alice:example.org < newpass.txt
 hsadm users deactivate @spammer:example.org --erase --yes
 hsadm users lock @alice:example.org true
 hsadm users whois @alice:example.org
+hsadm users suspend @spammer:example.org true
+hsadm users redact @spammer:example.org --since 2d --reason spam --yes --wait
+hsadm users set-ratelimit @bridge:example.org 0 0   # no rate limits at all for this user
 
 hsadm rooms list --order-by joined_members --dir b --limit 20
 hsadm rooms delete '!abc:example.org' --block --yes --wait
 hsadm rooms delete-status --room '!abc:example.org'
 hsadm rooms purge-history '!abc:example.org' --before 365d --yes --wait
 hsadm rooms make-admin '!abc:example.org' && hsadm rooms join '!abc:example.org'
+hsadm rooms messages '!abc:example.org' --type m.room.message --limit 50
 
 hsadm reports list --limit 20
 hsadm reports show 42
@@ -95,8 +99,8 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases; `ro
 
 | Group | Commands |
 | --- | --- |
-| `users` | `list` `show` `create` `deactivate` `reset-password` `set-admin` `lock` `shadow-ban` `whois` `devices` `rooms` `media` |
-| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `join` `make-admin` `block` `unblock` |
+| `users` | `list` `show` `create` `register` `deactivate` `reset-password` `set-admin` `lock` `suspend` `shadow-ban` `redact` `redact-status` `ratelimit` `set-ratelimit` `clear-ratelimit` `whois` `devices` `create-device` `delete-devices` `rooms` `memberships` `pushers` `account-data` `media` |
+| `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `join` `make-admin` `block` `unblock` `messages` |
 | `reports` | `list` `show` `delete` `users` `user-show` `user-delete` |
 | `tokens` | `list` `show` `create` `update` `delete` |
 | `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
@@ -104,7 +108,7 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases; `ro
 | `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
 | `server` | `version` `room-versions` `notice` |
 
-Commands that can't be undone (deactivate, room delete, history purge, room upgrade, token delete, report delete, media delete and purge, event re-signing) refuse to run without
+Commands that can't be undone (deactivate, redact, device delete, room delete, history purge, room upgrade, token delete, report delete, media delete and purge, event re-signing) refuse to run without
 `--yes`. A queued `bg resign` job can't be cancelled through the admin API.
 
 `rooms upgrade` replaces a room with one of another room version through the client API, as the token's user, which
@@ -132,6 +136,27 @@ is back, so the next send goes out right away instead of waiting out the interva
 experimental.
 
 `users lock` keeps the account and its sessions, but every API call fails with `M_USER_LOCKED` until it's unlocked.
+`users suspend` is softer: the user can still log in and read, but can't send, join, knock, invite, change their
+profile or redact other people's messages. Only local users can be suspended.
+
+`users redact` redacts a user's messages, encrypted messages and joins in every room they are in or banned from, or
+only in `--rooms`. Reactions, stickers and state changes such as room names stay. It runs as a
+background job on the server; `--wait` polls until it's done and exits with 1 if any event could not be redacted.
+`--since` and `--until` need Synapse 1.157 or newer, since older servers would ignore them and redact everything,
+so hsadm checks the server version first and refuses on older servers.
+
+`users register` creates a user with the server's `registration_shared_secret`, the way `register_new_matrix_user`
+does, so it works on a fresh server before there is any admin token. The server needs `registration_shared_secret` or
+`registration_shared_secret_path` set. The secret comes from `SYNAPSE_SHARED_SECRET`,
+`SYNAPSE_SHARED_SECRET_FILE` or `--secret-file`, never from a flag value, and the password from stdin.
+`--token-out` logs the new user in and writes the access token to a new file with mode 0600:
+
+```sh
+export SYNAPSE_SHARED_SECRET_FILE=/etc/synapse/shared_secret
+hsadm users register admin --admin --password-stdin --token-out ~/.config/hsadm/token < admin.pw
+```
+
+It does not work when Synapse uses Matrix Authentication Service.
 
 ## Exit codes
 

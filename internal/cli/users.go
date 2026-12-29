@@ -10,9 +10,9 @@ import (
 )
 
 func usersGroup() *group {
-	return &group{
+	g := &group{
 		name:  "users",
-		short: "list, show, create, lock, deactivate users; sessions, passwords",
+		short: "list, show, create, lock, suspend, redact, register users; devices, rate limits",
 		commands: []*command{
 			{
 				name:  "list",
@@ -81,6 +81,8 @@ func usersGroup() *group {
 			},
 		},
 	}
+	g.commands = append(g.commands, userExtraCommands()...)
+	return g
 }
 
 func str(fs *flag.FlagSet, name string) string { return fs.Lookup(name).Value.String() }
