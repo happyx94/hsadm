@@ -228,6 +228,43 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("login-as, activity and quarantine changes", func(t *testing.T) {
+		uid := fmt.Sprintf("@hsla%d:%s", stamp, server)
+		mustRun(t, env, "pw-la\n", "users", "create", uid, "--password-stdin")
+		t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", uid, "--yes") })
+		var la struct {
+			AccessToken string `json:"access_token"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "login-as", uid, "--valid-for", "10m", "--json"), &la)
+		var me struct {
+			UserID string `json:"user_id"`
+		}
+		e2 := map[string]string{}
+		for k, v := range env {
+			e2[k] = v
+		}
+		e2["SYNAPSE_TOKEN"] = la.AccessToken
+		client(t, e2, "GET", "/_matrix/client/v3/account/whoami", "application/json", nil, &me)
+		if me.UserID != uid {
+			t.Fatalf("whoami with login-as token = %q", me.UserID)
+		}
+		client(t, e2, "POST", "/_matrix/client/v3/logout", "application/json", []byte(`{}`), nil)
+		var act struct {
+			InvitesSent int `json:"invites_sent"`
+			RoomsJoined int `json:"rooms_joined"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "activity", uid, "--since", "1h", "--json"), &act)
+		if act.InvitesSent != 0 || act.RoomsJoined != 0 {
+			t.Errorf("activity for a new user = %+v", act)
+		}
+		// Smoke test: the feed answers and the output parses.
+		var qc struct {
+			Changes   []map[string]any `json:"changes"`
+			NextBatch int64            `json:"next_batch"`
+		}
+		mustJSON(t, mustRun(t, env, "", "media", "quarantine-changes", "--all", "--json"), &qc)
+	})
+
 	t.Run("tokens", func(t *testing.T) {
 		tok := fmt.Sprintf("hs%d", stamp)
 		var created map[string]any

@@ -11,7 +11,7 @@ import (
 )
 
 func mediaGroup() *group {
-	return &group{
+	g := &group{
 		name:  "media",
 		short: "inspect, quarantine and delete media",
 		commands: []*command{
@@ -66,6 +66,8 @@ func mediaGroup() *group {
 			},
 		},
 	}
+	g.commands = append(g.commands, mediaQuarantineChangesCommand())
+	return g
 }
 
 type mxc struct{ server, id, uri string }

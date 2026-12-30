@@ -99,11 +99,11 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases; `ro
 
 | Group | Commands |
 | --- | --- |
-| `users` | `list` `show` `create` `register` `deactivate` `reset-password` `set-admin` `lock` `suspend` `shadow-ban` `redact` `redact-status` `ratelimit` `set-ratelimit` `clear-ratelimit` `whois` `devices` `create-device` `delete-devices` `rooms` `memberships` `pushers` `account-data` `media` |
+| `users` | `list` `show` `create` `register` `deactivate` `reset-password` `set-admin` `lock` `suspend` `shadow-ban` `redact` `redact-status` `ratelimit` `set-ratelimit` `clear-ratelimit` `whois` `devices` `create-device` `delete-devices` `rooms` `memberships` `pushers` `account-data` `media` `login-as` `activity` |
 | `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `join` `make-admin` `block` `unblock` `messages` |
 | `reports` | `list` `show` `delete` `users` `user-show` `user-delete` |
 | `tokens` | `list` `show` `create` `update` `delete` |
-| `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` |
+| `media` | `info` `list` `quarantine` `unquarantine` `quarantine-room` `quarantine-user` `protect` `unprotect` `delete` `delete-before` `purge-remote` `quarantine-changes` |
 | `federation` | `destinations list` `destinations get` `destinations rooms` `destinations reset` |
 | `background-updates` (`bg`) | `status` `enable` `disable` `start` `resign` |
 | `server` | `version` `room-versions` `notice` |
@@ -120,6 +120,11 @@ hsadm rooms upgrade '!abc:example.org' --to 12 --make-admin --creators @owner:ex
 ```
 
 It refuses rooms that are already tombstoned and lower versions unless you pass `--allow-downgrade`.
+
+`users login-as` prints a token for that user without adding a device. It lasts an hour unless you pass
+`--valid-for` (0 never expires), and Synapse turns it off when Matrix Authentication Service handles login.
+`users activity` counts the invites a user sent and the rooms they joined since `--since` (default 24h), which
+helps spot invite spam.
 
 `rooms purge-history` keeps events sent by local users unless you add `--delete-local`, so on a server that
 mostly talks to itself it frees little without it. Room state and the latest message are always kept.

@@ -16,13 +16,14 @@ func usersGroup() *group {
 		commands: []*command{
 			{
 				name:  "list",
-				short: "List local users (deactivated ones only with --deactivated).",
+				short: "List local users (deactivated ones too with --deactivated, or only them with --only-deactivated).",
 				flags: func(fs *flag.FlagSet) {
 					fs.String("name", "", "match localpart or display name")
 					fs.String("user-id", "", "match user ID")
 					fs.Var(&triBool{}, "admins", "true: only admins, false: no admins")
 					fs.Var(&triBool{}, "guests", "false: leave out guests")
 					fs.Bool("deactivated", false, "include deactivated users")
+					fs.Bool("only-deactivated", false, "list only deactivated users")
 					fs.Bool("locked", false, "include locked users")
 					fs.String("order-by", "", "sort field, e.g. name, creation_ts, last_seen_ts")
 					fs.String("dir", "", "f (ascending, default) or b")
@@ -82,6 +83,7 @@ func usersGroup() *group {
 		},
 	}
 	g.commands = append(g.commands, userExtraCommands()...)
+	g.commands = append(g.commands, userActivityCommands()...)
 	return g
 }
 
@@ -109,16 +111,20 @@ func usersList(ctx context.Context, a *app, fs *flag.FlagSet, args []string) err
 	if limit < 0 {
 		return usagef("--limit must be 0 or more")
 	}
+	if boolFlag(fs, "deactivated") && boolFlag(fs, "only-deactivated") {
+		return usagef("use --deactivated or --only-deactivated, not both")
+	}
 	opts := &synapseadmin.ListUsersOptions{
-		Name:        str(fs, "name"),
-		UserID:      str(fs, "user-id"),
-		Admins:      tri(fs, "admins"),
-		Guests:      tri(fs, "guests"),
-		Deactivated: boolFlag(fs, "deactivated"),
-		Locked:      boolFlag(fs, "locked"),
-		OrderBy:     str(fs, "order-by"),
-		Dir:         str(fs, "dir"),
-		Limit:       pageSize(limit),
+		OnlyDeactivated: boolFlag(fs, "only-deactivated"),
+		Name:            str(fs, "name"),
+		UserID:          str(fs, "user-id"),
+		Admins:          tri(fs, "admins"),
+		Guests:          tri(fs, "guests"),
+		Deactivated:     boolFlag(fs, "deactivated"),
+		Locked:          boolFlag(fs, "locked"),
+		OrderBy:         str(fs, "order-by"),
+		Dir:             str(fs, "dir"),
+		Limit:           pageSize(limit),
 	}
 	users := []synapseadmin.User{}
 	for u, err := range c.Users.All(ctx, opts) {
