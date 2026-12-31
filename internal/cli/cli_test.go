@@ -571,6 +571,8 @@ func TestParseWhen(t *testing.T) {
 		"1767225600000":        time.UnixMilli(1767225600000),
 		"2d":                   now.Add(-48 * time.Hour),
 		"90m":                  now.Add(-90 * time.Minute),
+		"0.5d":                 now.Add(-12 * time.Hour),
+		"36500d":               now.Add(-36500 * 24 * time.Hour),
 	}
 	for in, want := range cases {
 		got, err := parseAgo(in, now)
@@ -581,9 +583,12 @@ func TestParseWhen(t *testing.T) {
 	if got, _ := parseWhen("1d", now); !got.Equal(now.Add(24 * time.Hour)) {
 		t.Errorf("parseWhen 1d = %v", got)
 	}
-	for _, bad := range []string{"", "soon", "-3d", "-1h", "12.5.3", "3xd", "0", "0d", "1e12d", "0s"} {
+	for _, bad := range []string{"", "soon", "-3d", "-1h", "12.5.3", "3xd", "0", "0d", "1e12d", "0s", "36501d", "NaNd", "nand", "+Infd", "30D", " 30d", "2026-02-30"} {
 		if _, err := parseAgo(bad, now); err == nil {
 			t.Errorf("parseAgo(%q) accepted", bad)
+		}
+		if _, err := parseWhen(bad, now); err == nil {
+			t.Errorf("parseWhen(%q) accepted", bad)
 		}
 	}
 }
