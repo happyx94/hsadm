@@ -75,7 +75,7 @@ type group struct {
 }
 
 func groups() []*group {
-	return []*group{usersGroup(), roomsGroup(), tokensGroup(), mediaGroup(), reportsGroup(), federationGroup(), bgGroup(), serverGroup()}
+	return []*group{usersGroup(), roomsGroup(), tokensGroup(), mediaGroup(), reportsGroup(), federationGroup(), statsGroup(), bgGroup(), serverGroup()}
 }
 
 const topUsage = `hsadm talks to the Synapse admin API.

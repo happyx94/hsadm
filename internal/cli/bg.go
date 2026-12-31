@@ -187,7 +187,7 @@ var keyIDRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 func serverGroup() *group {
 	return &group{
 		name:  "server",
-		short: "server version, room versions and notices",
+		short: "server version, room versions, notices and background tasks",
 		commands: []*command{
 			{name: "version", short: "Show the Synapse version.", run: serverVersion},
 			{name: "room-versions", short: "List the room versions the server can create.", run: serverRoomVersions},
@@ -197,6 +197,7 @@ func serverGroup() *group {
 				short: "Send a server notice to a local user.",
 				run:   serverNotice,
 			},
+			serverTasksCommand(),
 		},
 	}
 }

@@ -755,6 +755,119 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("stats, extremities, find, delete-media and tasks", func(t *testing.T) {
+		n := time.Now().UnixNano()
+		local := fmt.Sprintf("hsst%d", n)
+		uid := "@" + local + ":" + server
+		email := local + "@example.test"
+		extID := fmt.Sprintf("sub/%d@x", n)
+		body, _ := json.Marshal(map[string]any{
+			"threepids":    []map[string]string{{"medium": "email", "address": email}},
+			"external_ids": []map[string]string{{"auth_provider": "oidc-it", "external_id": extID}},
+		})
+		client(t, env, "PUT", "/_synapse/admin/v2/users/"+url.PathEscape(uid), "application/json", body, nil)
+		t.Cleanup(func() { itRun(t, env, "", "users", "deactivate", uid, "--yes") })
+
+		if out := strings.TrimSpace(mustRun(t, env, "", "users", "find", "--email", strings.ToUpper(email))); out != uid {
+			t.Errorf("find --email = %q", out)
+		}
+		if out := strings.TrimSpace(mustRun(t, env, "", "users", "find", "--provider", "oidc-it", "--external-id", extID)); out != uid {
+			t.Errorf("find --provider = %q", out)
+		}
+		if r := itRun(t, env, "", "users", "find", "--email", "nobody-"+email); r.code != exitNotFound {
+			t.Errorf("find unknown: %+v", r)
+		}
+
+		var la struct {
+			AccessToken string `json:"access_token"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "login-as", uid, "--valid-for", "10m", "--json"), &la)
+		ue := map[string]string{"SYNAPSE_URL": env["SYNAPSE_URL"], "SYNAPSE_TOKEN": la.AccessToken}
+		for _, b := range []string{"12345", "1234567890"} {
+			client(t, ue, "POST", "/_matrix/media/v3/upload?filename=st.txt", "text/plain", []byte(b), nil)
+		}
+		type stat struct {
+			UserID      string `json:"user_id"`
+			MediaCount  int    `json:"media_count"`
+			MediaLength int64  `json:"media_length"`
+		}
+		var st []stat
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			mustJSON(t, mustRun(t, env, "", "stats", "media", "--search", local, "--json"), &st)
+			if len(st) == 1 && st[0].UserID == uid && st[0].MediaCount == 2 && st[0].MediaLength == 15 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("stats media = %+v", st)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if out := mustRun(t, env, "", "stats", "media", "--search", local, "--since", "1h"); !strings.Contains(out, uid) {
+			t.Errorf("stats media table: %s", out)
+		}
+
+		if r := itRun(t, env, "", "users", "delete-media", uid); r.code != exitUsage {
+			t.Errorf("delete-media without --yes: %+v", r)
+		}
+		var del struct {
+			DeletedMedia []string `json:"deleted_media"`
+			Total        int      `json:"total"`
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "delete-media", uid, "--yes", "--limit", "1", "--json"), &del)
+		if del.Total != 1 || len(del.DeletedMedia) != 1 {
+			t.Errorf("delete-media --limit 1 = %+v", del)
+		}
+		mustJSON(t, mustRun(t, env, "", "users", "delete-media", uid, "--yes", "--all", "--json"), &del)
+		if del.Total != 1 {
+			t.Errorf("delete-media --all = %+v", del)
+		}
+		mustJSON(t, mustRun(t, env, "", "stats", "media", "--search", local, "--json"), &st)
+		if len(st) != 0 {
+			t.Errorf("stats after delete-media = %+v", st)
+		}
+
+		var cr struct {
+			RoomID string `json:"room_id"`
+		}
+		client(t, env, "POST", "/_matrix/client/v3/createRoom", "application/json", []byte(`{"name":"Extremities"}`), &cr)
+		var fx []map[string]any
+		mustJSON(t, mustRun(t, env, "", "rooms", "extremities", cr.RoomID, "--json"), &fx)
+		if len(fx) != 1 || fx[0]["event_id"] == "" {
+			t.Errorf("extremities = %v", fx)
+		}
+		if r := itRun(t, env, "", "rooms", "delete-extremities", cr.RoomID); r.code != exitUsage {
+			t.Errorf("delete-extremities without --yes: %+v", r)
+		}
+		var dx struct {
+			Deleted int `json:"deleted"`
+		}
+		mustJSON(t, mustRun(t, env, "", "rooms", "delete-extremities", cr.RoomID, "--yes", "--json"), &dx)
+		if dx.Deleted != 0 {
+			t.Errorf("delete-extremities on a quiet room = %+v", dx)
+		}
+
+		r := itRun(t, env, "", "stats", "rooms", "--json")
+		switch os.Getenv("SYNAPSE_DB") {
+		case "postgres":
+			var rooms []map[string]any
+			if r.code != 0 {
+				t.Fatalf("stats rooms on postgres: %+v", r)
+			}
+			mustJSON(t, r.stdout, &rooms)
+		case "sqlite":
+			if r.code != exitError || !strings.Contains(r.stderr, "SQLite") {
+				t.Errorf("stats rooms on sqlite: %+v", r)
+			}
+		}
+
+		var tasks []map[string]any
+		mustJSON(t, mustRun(t, env, "", "server", "tasks", "--status", "complete,failed", "--json"), &tasks)
+		if r := itRun(t, env, "", "server", "tasks", "--status", "done"); r.code != exitUsage {
+			t.Errorf("tasks bad status: %+v", r)
+		}
+	})
+
 	t.Run("register", func(t *testing.T) {
 		secret := os.Getenv("SYNAPSE_SHARED_SECRET")
 		if secret == "" {

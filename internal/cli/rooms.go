@@ -13,9 +13,9 @@ import (
 )
 
 func roomsGroup() *group {
-	return &group{
+	g := &group{
 		name:  "rooms",
-		short: "list, show, join, block, upgrade and delete rooms; read and purge room history",
+		short: "list, show, join, block, upgrade and delete rooms; read and purge room history; extremities",
 		commands: []*command{
 			{
 				name:  "list",
@@ -122,6 +122,8 @@ func roomsGroup() *group {
 			},
 		},
 	}
+	g.commands = append(g.commands, roomHealthCommands()...)
+	return g
 }
 
 func roomsList(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {

@@ -84,6 +84,7 @@ func usersGroup() *group {
 	}
 	g.commands = append(g.commands, userExtraCommands()...)
 	g.commands = append(g.commands, userActivityCommands()...)
+	g.commands = append(g.commands, userCleanupCommands()...)
 	return g
 }
 
