@@ -126,7 +126,14 @@ jobs:
           test "$code" = 3
       - name: Synapse logs
         if: failure()
-        run: docker logs synapse 2>&1 | tail -200
+        run: |
+          docker logs synapse > synapse.log 2>&1 || true
+          # Server-side task failures (room delete, purge) log a traceback
+          # that is usually older than the last 200 lines.
+          echo "== errors"
+          grep -n -A30 -E " - ERROR - |Traceback" synapse.log | tail -300 || true
+          echo "== last 200 lines"
+          tail -200 synapse.log
 
   federation:
     # Two Synapse servers that federate over self-signed TLS on a Docker
