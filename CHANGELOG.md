@@ -6,6 +6,11 @@ on the [releases page](https://github.com/happyx94/hsadm/releases).
 
 ## [Unreleased]
 
+### Added
+
+- `users available <localpart>` checks whether a localpart can be registered with Synapse's admin API. It prints
+  `available` and exits 0, or `taken` and exits 3.
+
 ## [0.10.1] - 2026-12-31
 
 ### Fixed

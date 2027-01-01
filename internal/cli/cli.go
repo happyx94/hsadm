@@ -29,6 +29,12 @@ const (
 	exitNotFound = 3
 )
 
+// errTaken means the command ran and answered "no", which exits 3 like a
+// missing object (users available prints "taken" and exits 3).
+type errTaken struct{}
+
+func (errTaken) Error() string { return "taken" }
+
 // Env is everything a command touches outside the process.
 type Env struct {
 	Stdin  io.Reader
@@ -205,6 +211,10 @@ func Run(ctx context.Context, args []string, env Env) int {
 	err = cmd.run(ctx, a, fs, pos)
 	if err == nil {
 		return exitOK
+	}
+	var taken errTaken
+	if errors.As(err, &taken) {
+		return exitNotFound
 	}
 	var ue *usageError
 	if errors.As(err, &ue) {
