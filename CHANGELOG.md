@@ -6,6 +6,13 @@ on the [releases page](https://github.com/happyx94/hsadm/releases).
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
+### Added
+
+- `users available <localpart>` checks whether a localpart can be registered with Synapse's admin API. It prints
+  `available` and exits 0, or `taken` and exits 3. Thanks @SatriaBagusNurhadianto (#8).
+
 ## [0.10.1] - 2026-12-31
 
 ### Fixed
@@ -154,7 +161,8 @@ First release: `users`, `rooms`, `tokens`, `media` and `bg` commands for the Syn
 Every command takes `--json`. The token comes from `SYNAPSE_TOKEN` or a token file, passwords from
 stdin.
 
-[Unreleased]: https://github.com/happyx94/hsadm/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/happyx94/hsadm/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/happyx94/hsadm/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/happyx94/hsadm/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/happyx94/hsadm/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/happyx94/hsadm/compare/v0.8.0...v0.9.0

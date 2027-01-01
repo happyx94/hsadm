@@ -106,7 +106,7 @@ take `=true` or `=false`. Room commands take room IDs (`!...`), not aliases; `ro
 
 | Group | Commands |
 | --- | --- |
-| `users` | `list` `show` `create` `register` `deactivate` `reset-password` `set-admin` `lock` `suspend` `shadow-ban` `redact` `redact-status` `ratelimit` `set-ratelimit` `clear-ratelimit` `whois` `devices` `create-device` `delete-devices` `rooms` `memberships` `pushers` `account-data` `media` `delete-media` `login-as` `activity` `find` |
+| `users` | `list` `show` `create` `register` `deactivate` `reset-password` `set-admin` `lock` `suspend` `shadow-ban` `redact` `redact-status` `ratelimit` `set-ratelimit` `clear-ratelimit` `whois` `devices` `create-device` `delete-devices` `rooms` `memberships` `pushers` `account-data` `media` `delete-media` `login-as` `activity` `find` `available` |
 | `rooms` | `list` `show` `members` `delete` `delete-status` `purge-history` `purge-status` `upgrade` `join` `make-admin` `block` `unblock` `messages` `extremities` `delete-extremities` |
 | `reports` | `list` `show` `delete` `users` `user-show` `user-delete` |
 | `tokens` | `list` `show` `create` `update` `delete` |
@@ -133,6 +133,9 @@ It refuses rooms that are already tombstoned and lower versions unless you pass 
 `--valid-for` (0 never expires), and Synapse turns it off when Matrix Authentication Service handles login.
 `users activity` counts the invites a user sent and the rooms they joined since `--since` (default 24h), which
 helps spot invite spam.
+`users available <localpart>` asks Synapse whether a localpart can be registered. It prints `available` and exits 0,
+or `taken` and exits 3, so a script can gate a bulk import on it. `@bob:example.org` is a usage error; pass the
+localpart `bob`.
 
 `stats media` lists local users by how much they uploaded, largest first; `--since` and `--until` count only media
 from that window, which shows who filled the disk last month. `stats rooms` lists the 10 rooms that take the most
@@ -192,7 +195,7 @@ It does not work when Synapse uses Matrix Authentication Service.
 | 0 | success |
 | 1 | error (network, permission, server error), or a purge or deletion waited on with `--wait` failed |
 | 2 | bad usage |
-| 3 | the user, room, event, token, media, purge or federation destination wasn't found, or there was nothing to purge |
+| 3 | the user, room, event, token, media, purge or federation destination wasn't found, there was nothing to purge, or a localpart is taken |
 
 ## Tests
 

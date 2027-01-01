@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -145,7 +146,8 @@ func TestUsersRegister(t *testing.T) {
 	if err != nil || string(b) != "syt_new\n" {
 		t.Fatalf("token file %q %v", b, err)
 	}
-	if st, _ := os.Stat(tokPath); st.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits; Go reports 0666 for any writable file there.
+	if st, _ := os.Stat(tokPath); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Errorf("token file mode %v", st.Mode())
 	}
 	// The token file must be new.

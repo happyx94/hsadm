@@ -235,6 +235,12 @@ func userCleanupCommands() []*command {
 			run: usersFind,
 		},
 		{
+			name:  "available",
+			args:  "<localpart>",
+			short: "Check whether a localpart can be registered. Exit code 3 when it is taken.",
+			run:   usersAvailable,
+		},
+		{
 			name:  "delete-media",
 			args:  "<user>",
 			short: "Delete media a local user uploaded, newest first by default. Needs --yes; up to --limit files, or all with --all.",
@@ -304,6 +310,44 @@ func usersFind(ctx context.Context, a *app, fs *flag.FlagSet, args []string) err
 	}
 	out["user_id"] = id
 	return a.done(out, "%s", clean(id))
+}
+
+// usersAvailable checks a localpart with Synapse's username availability
+// endpoint. A taken name exits 3, which scripts can test for directly.
+func usersAvailable(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {
+	if err := wantArgs(args, 1, "<localpart>"); err != nil {
+		return err
+	}
+	local := args[0]
+	if local == "" {
+		return usagef("want a localpart like bob, not an empty string")
+	}
+	if strings.HasPrefix(local, "@") || strings.Contains(local, ":") {
+		return usagef("want a localpart like bob, not %q; pass the part before the domain", local)
+	}
+	c, err := a.api()
+	if err != nil {
+		return err
+	}
+	available, err := c.Users.UsernameAvailable(ctx, local)
+	if err != nil {
+		return err
+	}
+	if a.json {
+		if err := printJSON(a.env.Stdout, map[string]any{"username": local, "available": available}); err != nil {
+			return err
+		}
+		if !available {
+			return errTaken{}
+		}
+		return nil
+	}
+	if available {
+		fmt.Fprintln(a.env.Stdout, "available")
+		return nil
+	}
+	fmt.Fprintln(a.env.Stdout, "taken")
+	return errTaken{}
 }
 
 func usersDeleteMedia(ctx context.Context, a *app, fs *flag.FlagSet, args []string) error {

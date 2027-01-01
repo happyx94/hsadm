@@ -256,3 +256,74 @@ func TestServerTasks(t *testing.T) {
 		t.Fatalf("empty: %+v", r)
 	}
 }
+
+func TestUsersAvailable(t *testing.T) {
+	route := "GET /_synapse/admin/v1/username_available"
+	available := func(f *fake) {
+		f.routes[route] = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"available":true}`))
+		}
+	}
+	taken := func(f *fake) {
+		f.routes[route] = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"errcode":"M_USER_IN_USE","error":"User ID already in use"}`))
+		}
+	}
+	invalid := func(f *fake) {
+		f.routes[route] = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"errcode":"M_INVALID_USERNAME","error":"Invalid username"}`))
+		}
+	}
+
+	f := newFake(t)
+	available(f)
+	r := f.run(t, "", "users", "available", "bob")
+	if r.code != 0 || strings.TrimSpace(r.stdout) != "available" {
+		t.Fatalf("available: %+v", r)
+	}
+	q, _ := url.ParseQuery(f.requests()[0].query)
+	if q.Get("username") != "bob" {
+		t.Fatalf("query = %q", f.requests()[0].query)
+	}
+
+	f = newFake(t)
+	available(f)
+	r = f.run(t, "", "users", "available", "bob", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"username": "bob"`) || !strings.Contains(r.stdout, `"available": true`) {
+		t.Fatalf("json available: %+v", r)
+	}
+
+	f = newFake(t)
+	taken(f)
+	r = f.run(t, "", "users", "available", "taken")
+	if r.code != exitNotFound || strings.TrimSpace(r.stdout) != "taken" {
+		t.Fatalf("taken: %+v", r)
+	}
+
+	f = newFake(t)
+	taken(f)
+	r = f.run(t, "", "users", "available", "taken", "--json")
+	if r.code != exitNotFound || !strings.Contains(r.stdout, `"username": "taken"`) || !strings.Contains(r.stdout, `"available": false`) {
+		t.Fatalf("json taken: %+v", r)
+	}
+
+	f = newFake(t)
+	invalid(f)
+	if r := f.run(t, "", "users", "available", "BAD NAME"); r.code != exitError {
+		t.Fatalf("invalid: %+v", r)
+	}
+
+	f = newFake(t)
+	available(f)
+	if r := f.run(t, "", "users", "available", "@bob:example.org"); r.code != exitUsage {
+		t.Fatalf("user ID: %+v", r)
+	}
+	if len(f.requests()) != 0 {
+		t.Fatalf("usage error reached the server: %+v", f.requests())
+	}
+}
