@@ -135,7 +135,7 @@ jobs:
           # Server-side task failures (room delete, purge) log a traceback
           # that is usually older than the last 200 lines.
           echo "== errors"
-          grep -n -A30 -E " - ERROR - |Traceback" synapse.log | tail -300 || true
+          grep -n -A60 -E " - ERROR - |Traceback" synapse.log | tail -400 || true
           echo "== last 200 lines"
           tail -200 synapse.log
 

@@ -493,8 +493,26 @@ func TestIntegration(t *testing.T) {
 		mustRun(t, env, "", "rooms", "block", cr.RoomID)
 		mustRun(t, env, "", "rooms", "unblock", cr.RoomID)
 
+		// Synapse's shutdown_and_purge task can fail on its own side (seen on
+		// the SQLite job: the purge transaction errored and the task came back
+		// "failed" with an empty error). The room is already shut down by then,
+		// so a fresh delete request is safe and finishes the purge. Retry that
+		// case a couple of times; any other exit still fails the test.
 		var st map[string]any
-		mustJSON(t, mustRun(t, env, "", "rooms", "delete", cr.RoomID, "--yes", "--block", "--wait", "--poll", "500ms", "--json"), &st)
+		for attempt := 1; ; attempt++ {
+			r := itRun(t, env, "", "rooms", "delete", cr.RoomID, "--yes", "--block", "--wait", "--poll", "500ms", "--json")
+			st = nil
+			if r.stdout != "" {
+				mustJSON(t, r.stdout, &st)
+			}
+			if r.code == 0 || st["status"] != "failed" || attempt == 3 {
+				if r.code != 0 {
+					t.Fatalf("rooms delete (attempt %d): exit %d\nstdout: %s\nstderr: %s", attempt, r.code, r.stdout, r.stderr)
+				}
+				break
+			}
+			t.Logf("rooms delete attempt %d: server reported the purge task failed (error %q), retrying", attempt, st["error"])
+		}
 		if st["status"] != "complete" || st["room_id"] != cr.RoomID {
 			t.Fatalf("delete %v", st)
 		}
